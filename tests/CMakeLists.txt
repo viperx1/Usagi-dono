@@ -131,6 +131,8 @@ set(USAGI_TEST_CORE_SOURCES
     ../usagi/src/deletionlockmanager.cpp
     ../usagi/src/factorweightlearner.cpp
     ../usagi/src/grouppreferencemanager.cpp
+    ../usagi/src/deletionqueue.cpp
+    ../usagi/src/hybriddeletionclassifier.cpp
     ../usagi/src/deletionhistorymanager.cpp
     ../usagi/src/deletionlock.h
     ../usagi/src/deletioncandidate.h
@@ -172,6 +174,8 @@ set(USAGI_TEST_CORE_SOURCES
     ../usagi/src/deletionlockmanager.h
     ../usagi/src/factorweightlearner.h
     ../usagi/src/grouppreferencemanager.h
+    ../usagi/src/deletionqueue.h
+    ../usagi/src/hybriddeletionclassifier.h
     ../usagi/src/deletionhistorymanager.h
     ../usagi/src/deletionlock.h
     ../usagi/src/deletionhistoryentry.h
@@ -2008,6 +2012,46 @@ if(WIN32)
 endif()
 
 add_test(NAME test_deletion_candidate_display COMMAND test_deletion_candidate_display -v2)
+
+# Test: DeletionQueue debounce
+set(DELETION_QUEUE_DEBOUNCE_TEST_SOURCES
+    test_deletion_queue_debounce.cpp
+)
+
+set(DELETION_QUEUE_DEBOUNCE_TEST_HEADERS
+)
+
+add_executable(test_deletion_queue_debounce ${DELETION_QUEUE_DEBOUNCE_TEST_SOURCES} ${DELETION_QUEUE_DEBOUNCE_TEST_HEADERS})
+skip_automoc_for_usagi_sources(test_deletion_queue_debounce)
+
+target_link_libraries(test_deletion_queue_debounce PRIVATE
+    Qt6::Core
+    Qt6::Test
+    Qt6::Sql
+)
+
+target_include_directories(test_deletion_queue_debounce PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src
+)
+
+# Windows console subsystem
+if(WIN32)
+    target_link_options(test_deletion_queue_debounce PRIVATE
+        "-Wl,--subsystem,console"
+    )
+
+    get_target_property(qt_core_type Qt6::Core TYPE)
+    if(qt_core_type STREQUAL "STATIC_LIBRARY")
+        qt_import_plugins(test_deletion_queue_debounce
+            INCLUDE
+                Qt::QWindowsIntegrationPlugin
+                Qt::QWindowsVistaStylePlugin
+                Qt::QSQLiteDriverPlugin
+        )
+    endif()
+endif()
+
+add_test(NAME test_deletion_queue_debounce COMMAND test_deletion_queue_debounce -v2)
 
 # ==========================================================
 # LINK TEST EXECUTABLES TO SHARED CORE

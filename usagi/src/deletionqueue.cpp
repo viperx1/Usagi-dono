@@ -20,6 +20,9 @@ DeletionQueue::DeletionQueue(HybridDeletionClassifier &classifier,
     , m_learner(learner)
 {
     m_groupPreferences.ensureTablesExist();
+    m_rebuildTimer.setSingleShot(true);
+    m_rebuildTimer.setInterval(DEBOUNCE_MS);
+    connect(&m_rebuildTimer, &QTimer::timeout, this, &DeletionQueue::rebuild);
 }
 
 // ---------------------------------------------------------------------------
@@ -28,6 +31,8 @@ DeletionQueue::DeletionQueue(HybridDeletionClassifier &classifier,
 
 void DeletionQueue::rebuild()
 {
+    m_rebuildTimer.stop();
+
     LOG(QString("DeletionQueue::rebuild() entered, thread=%1")
         .arg((quintptr)QThread::currentThreadId()));
 
@@ -118,6 +123,15 @@ void DeletionQueue::rebuild()
     if (needsUserChoice()) {
         emit choiceNeeded();
     }
+}
+
+// ---------------------------------------------------------------------------
+// scheduleRebuild  (debounced)
+// ---------------------------------------------------------------------------
+
+void DeletionQueue::scheduleRebuild()
+{
+    m_rebuildTimer.start();
 }
 
 // ---------------------------------------------------------------------------
@@ -281,25 +295,25 @@ QPair<DeletionCandidate, DeletionCandidate> DeletionQueue::getAvsBPair() const
 void DeletionQueue::lockAnime(int aid)
 {
     m_lockManager.lockAnime(aid);
-    rebuild();
+    scheduleRebuild();
 }
 
 void DeletionQueue::unlockAnime(int aid)
 {
     m_lockManager.unlockAnime(aid);
-    rebuild();
+    scheduleRebuild();
 }
 
 void DeletionQueue::lockEpisode(int eid)
 {
     m_lockManager.lockEpisode(eid);
-    rebuild();
+    scheduleRebuild();
 }
 
 void DeletionQueue::unlockEpisode(int eid)
 {
     m_lockManager.unlockEpisode(eid);
-    rebuild();
+    scheduleRebuild();
 }
 
 // ---------------------------------------------------------------------------
@@ -341,14 +355,14 @@ void DeletionQueue::recordChoice(int keptLid, int deletedLid, const QString &tar
             LOG(QString("DeletionQueue: invalid group preference keptGid=%1 deletedGid=%2")
                 .arg(keptGid).arg(deletedGid));
         }
-        rebuild();
+        scheduleRebuild();
         return;
     }
 
     if (target.isEmpty() || !FactorWeightLearner::factorNames().contains(target)) {
         LOG(QString("DeletionQueue: no weighted target for kept=%1 deleted=%2 target='%3'")
             .arg(keptLid).arg(deletedLid).arg(target));
-        rebuild();
+        scheduleRebuild();
         return;
     }
 
@@ -356,5 +370,5 @@ void DeletionQueue::recordChoice(int keptLid, int deletedLid, const QString &tar
     QMap<QString, double> keptFactors   = m_classifier.normalizeFactors(keptLid);
     QMap<QString, double> deletedFactors = m_classifier.normalizeFactors(deletedLid);
     m_learner.recordChoice(keptLid, deletedLid, target, keptFactors, deletedFactors);
-    rebuild();
+    scheduleRebuild();
 }

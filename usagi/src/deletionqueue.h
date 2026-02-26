@@ -5,6 +5,7 @@
 #include <QList>
 #include <QPair>
 #include <QString>
+#include <QTimer>
 #include "deletioncandidate.h"
 #include "grouppreferencemanager.h"
 
@@ -37,6 +38,8 @@ class FactorWeightLearner;
  * rebuild() classifies ALL local files and populates two disjoint lists:
  *   m_candidates  – deletable files (T0-T3), sorted by tier + score
  *   m_lockedFiles – locked files shown for visibility
+ *
+ * scheduleRebuild() coalesces rapid requests into a single deferred rebuild.
  */
 class DeletionQueue : public QObject
 {
@@ -48,8 +51,11 @@ public:
                            FactorWeightLearner &learner,
                            QObject *parent = nullptr);
 
-    /// Re-classify every local file.
+    /// Re-classify every local file immediately.
     void rebuild();
+
+    /// Schedule a deferred rebuild, coalescing rapid successive calls.
+    void scheduleRebuild();
 
     /// Top candidate (nullptr if empty).
     const DeletionCandidate *next() const;
@@ -78,7 +84,7 @@ public:
     /// Compatibility helper: returns the prompt's A/B candidates.
     QPair<DeletionCandidate, DeletionCandidate> getAvsBPair() const;
 
-    // ── Lock actions (delegates + rebuilds) ──
+    // ── Lock actions (delegates + schedules rebuild) ──
     void lockAnime(int aid);
     void unlockAnime(int aid);
     void lockEpisode(int eid);
@@ -89,6 +95,9 @@ public:
 
     /// Process an A vs B user choice for the given target.
     void recordChoice(int keptLid, int deletedLid, const QString &target);
+
+    /// Debounce interval in milliseconds for scheduleRebuild().
+    static constexpr int DEBOUNCE_MS = 500;
 
 signals:
     void queueRebuilt();
@@ -103,6 +112,7 @@ private:
     DeletionLockManager &m_lockManager;
     FactorWeightLearner &m_learner;
     GroupPreferenceManager m_groupPreferences;
+    QTimer m_rebuildTimer;
 };
 
 inline bool DeletionChoicePrompt::isWeightedFactor() const
