@@ -112,6 +112,14 @@ void TestChainFilteringStandalone::cleanup()
 {
     delete manager;
     delete container;
+
+    // Clear test data so each test starts with a clean slate (the anime table
+    // uses aid as PRIMARY KEY and methods reuse the same test aids).
+    QSqlQuery query(db);
+    query.exec("DELETE FROM anime");
+    query.exec("DELETE FROM anime_titles");
+    query.exec("DELETE FROM episode");
+    query.exec("DELETE FROM mylist");
 }
 
 void TestChainFilteringStandalone::createTestDatabase()
