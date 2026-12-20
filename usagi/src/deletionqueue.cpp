@@ -319,36 +319,42 @@ QMap<QString, double> DeletionQueue::factorsFor(int lid) const
     return m_classifier.normalizeFactors(lid);
 }
 
+bool DeletionQueue::recordGroupPreferenceForLids(int keptLid, int deletedLid)
+{
+    auto gidForLid = [this](int lid) {
+        for (const DeletionCandidate &c : m_candidates) {
+            if (c.lid == lid && c.gid > 0) return c.gid;
+        }
+        for (const DeletionCandidate &c : m_lockedFiles) {
+            if (c.lid == lid && c.gid > 0) return c.gid;
+        }
+        QSqlDatabase db = QSqlDatabase::database();
+        if (!db.isValid() || !db.isOpen()) return -1;
+        QSqlQuery q(db);
+        q.prepare("SELECT f.gid FROM mylist m "
+                  "LEFT JOIN file f ON f.fid = m.fid WHERE m.lid = :lid");
+        q.bindValue(":lid", lid);
+        if (q.exec() && q.next()) return q.value(0).toInt();
+        return -1;
+    };
+
+    const int keptGid = gidForLid(keptLid);
+    const int deletedGid = gidForLid(deletedLid);
+    if (keptGid > 0 && deletedGid > 0 && keptGid != deletedGid) {
+        m_groupPreferences.recordPreference(keptGid, deletedGid);
+        LOG(QString("DeletionQueue: group preference keptGid=%1 > deletedGid=%2")
+            .arg(keptGid).arg(deletedGid));
+        return true;
+    }
+    LOG(QString("DeletionQueue: invalid group preference keptGid=%1 deletedGid=%2")
+        .arg(keptGid).arg(deletedGid));
+    return false;
+}
+
 void DeletionQueue::recordChoice(int keptLid, int deletedLid, const QString &target)
 {
     if (target == QLatin1String("group_preference")) {
-        auto gidForLid = [this](int lid) {
-            for (const DeletionCandidate &c : m_candidates) {
-                if (c.lid == lid && c.gid > 0) return c.gid;
-            }
-            for (const DeletionCandidate &c : m_lockedFiles) {
-                if (c.lid == lid && c.gid > 0) return c.gid;
-            }
-            QSqlDatabase db = QSqlDatabase::database();
-            if (!db.isValid() || !db.isOpen()) return -1;
-            QSqlQuery q(db);
-            q.prepare("SELECT f.gid FROM mylist m "
-                      "LEFT JOIN file f ON f.fid = m.fid WHERE m.lid = :lid");
-            q.bindValue(":lid", lid);
-            if (q.exec() && q.next()) return q.value(0).toInt();
-            return -1;
-        };
-
-        const int keptGid = gidForLid(keptLid);
-        const int deletedGid = gidForLid(deletedLid);
-        if (keptGid > 0 && deletedGid > 0 && keptGid != deletedGid) {
-            m_groupPreferences.recordPreference(keptGid, deletedGid);
-            LOG(QString("DeletionQueue: group preference keptGid=%1 > deletedGid=%2")
-                .arg(keptGid).arg(deletedGid));
-        } else {
-            LOG(QString("DeletionQueue: invalid group preference keptGid=%1 deletedGid=%2")
-                .arg(keptGid).arg(deletedGid));
-        }
+        recordGroupPreferenceForLids(keptLid, deletedLid);
         scheduleRebuild();
         return;
     }

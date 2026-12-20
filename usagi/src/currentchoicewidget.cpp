@@ -548,7 +548,9 @@ void CurrentChoiceWidget::populateGroupPreferences()
     }
 
     if (edges.isEmpty()) {
-        m_groupPrefsSummaryLabel->setText("No group preferences recorded.");
+        m_groupPrefsSummaryLabel->setText(
+            "No group preferences recorded. Delete one of two same-episode "
+            "files from different groups to record a preference.");
     } else {
         m_groupPrefsSummaryLabel->setText(
             QString("%1 direct preference(s), %2 ranked group(s)")
@@ -825,15 +827,21 @@ DeletionCandidate CurrentChoiceWidget::queryFileDetails(int lid) const
     c.lid = lid;
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
-    q.prepare("SELECT lf.path, a.nameromaji, m.aid FROM mylist m "
+    q.prepare("SELECT lf.path, a.nameromaji, m.aid, m.eid, f.gid, g.name "
+              "FROM mylist m "
               "LEFT JOIN local_files lf ON lf.id = m.local_file "
               "LEFT JOIN anime a ON a.aid = m.aid "
+              "LEFT JOIN file f ON f.fid = m.fid "
+              "LEFT JOIN `group` g ON g.gid = f.gid "
               "WHERE m.lid = :lid");
     q.bindValue(":lid", lid);
     if (q.exec() && q.next()) {
         c.filePath  = q.value(0).toString();
         c.animeName = q.value(1).toString();
         c.aid       = q.value(2).toInt();
+        c.eid       = q.value(3).toInt();
+        c.gid       = q.value(4).toInt();
+        c.groupName = q.value(5).toString();
     }
     return c;
 }
@@ -852,6 +860,10 @@ void CurrentChoiceWidget::onDeleteAClicked()
         const bool isGroup = (m_currentTarget == QLatin1String("group_preference"));
         const bool isManual = (m_currentTarget == QLatin1String("__manual__"));
         const bool isWeighted = !m_currentTarget.isEmpty() && !isGroup && !isManual;
+        const bool sameEpisodeGroupPair =
+            m_currentA.eid > 0 && m_currentA.eid == m_currentB.eid
+            && m_currentA.gid > 0 && m_currentB.gid > 0
+            && m_currentA.gid != m_currentB.gid;
         QString reason = m_currentPromptReason;
         QString deletionType;
         if (isGroup) {
@@ -878,6 +890,9 @@ void CurrentChoiceWidget::onDeleteAClicked()
         if (isWeighted || isGroup) {
             m_queue.recordChoice(keptLid, deletedLid, m_currentTarget);
         }
+        if (sameEpisodeGroupPair && !isGroup) {
+            m_queue.recordGroupPreferenceForLids(keptLid, deletedLid);
+        }
         emit deleteFileRequested(deletedLid, reason, deletionType);
     } else {
         // Single confirmation: delete, no learning
@@ -901,6 +916,10 @@ void CurrentChoiceWidget::onDeleteBClicked()
     const bool isGroup = (m_currentTarget == QLatin1String("group_preference"));
     const bool isManual = (m_currentTarget == QLatin1String("__manual__"));
     const bool isWeighted = !m_currentTarget.isEmpty() && !isGroup && !isManual;
+    const bool sameEpisodeGroupPair =
+        m_currentA.eid > 0 && m_currentA.eid == m_currentB.eid
+        && m_currentA.gid > 0 && m_currentB.gid > 0
+        && m_currentA.gid != m_currentB.gid;
     QString reason = m_currentPromptReason;
     QString deletionType;
     if (isGroup) {
@@ -926,6 +945,9 @@ void CurrentChoiceWidget::onDeleteBClicked()
     }
     if (isWeighted || isGroup) {
         m_queue.recordChoice(keptLid, deletedLid, m_currentTarget);
+    }
+    if (sameEpisodeGroupPair && !isGroup) {
+        m_queue.recordGroupPreferenceForLids(keptLid, deletedLid);
     }
     emit deleteFileRequested(deletedLid, reason, deletionType);
     refresh();

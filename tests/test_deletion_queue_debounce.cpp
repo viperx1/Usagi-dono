@@ -26,6 +26,7 @@ private slots:
     void testRebuildFiresImmediately();
     void testRebuildCancelsPendingSchedule();
     void testDebounceConstant();
+    void testRecordGroupPreferenceForLids();
 
 private:
     void setupDatabase();
@@ -45,9 +46,11 @@ void TestDeletionQueueDebounce::setupDatabase()
     QSqlQuery q(db);
     q.exec("CREATE TABLE IF NOT EXISTS mylist ("
            "lid INTEGER PRIMARY KEY, state INTEGER DEFAULT 0, "
-           "local_file INTEGER)");
+           "local_file INTEGER, fid INTEGER)");
     q.exec("CREATE TABLE IF NOT EXISTS local_files ("
            "id INTEGER PRIMARY KEY, path TEXT)");
+    q.exec("CREATE TABLE IF NOT EXISTS file ("
+           "fid INTEGER PRIMARY KEY, gid INTEGER)");
     q.exec("CREATE TABLE IF NOT EXISTS deletion_locks ("
            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
            "lock_type TEXT NOT NULL, target_id INTEGER NOT NULL, "
@@ -57,6 +60,9 @@ void TestDeletionQueueDebounce::setupDatabase()
     q.exec("CREATE TABLE IF NOT EXISTS deletion_choices ("
            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
            "kept_lid INTEGER, deleted_lid INTEGER, timestamp TEXT)");
+    q.exec("CREATE TABLE IF NOT EXISTS group_preferences ("
+           "higher_gid INTEGER NOT NULL, lower_gid INTEGER NOT NULL, "
+           "chosen_at INTEGER, PRIMARY KEY(higher_gid, lower_gid))");
 }
 
 void TestDeletionQueueDebounce::teardownDatabase()
@@ -80,6 +86,8 @@ void TestDeletionQueueDebounce::cleanup()
     QSqlQuery q(QSqlDatabase::database());
     q.exec("DELETE FROM mylist");
     q.exec("DELETE FROM local_files");
+    q.exec("DELETE FROM file");
+    q.exec("DELETE FROM group_preferences");
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +165,30 @@ void TestDeletionQueueDebounce::testDebounceConstant()
 {
     QVERIFY(DeletionQueue::DEBOUNCE_MS > 0);
     QVERIFY(DeletionQueue::DEBOUNCE_MS <= 2000);
+}
+
+void TestDeletionQueueDebounce::testRecordGroupPreferenceForLids()
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery q(db);
+    QVERIFY(q.exec("INSERT INTO file (fid, gid) VALUES (1, 10)"));
+    QVERIFY(q.exec("INSERT INTO file (fid, gid) VALUES (2, 20)"));
+    QVERIFY(q.exec("INSERT INTO mylist (lid, fid) VALUES (100, 1)"));
+    QVERIFY(q.exec("INSERT INTO mylist (lid, fid) VALUES (200, 2)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+    DeletionQueue queue(classifier, lockManager, learner);
+
+    QVERIFY(queue.recordGroupPreferenceForLids(100, 200));
+    QVERIFY(queue.groupPreferences().isHigher(10, 20));
+    QVERIFY(!queue.groupPreferences().isHigher(20, 10));
+
+    // Same group / invalid lids do not create a preference.
+    QVERIFY(!queue.recordGroupPreferenceForLids(100, 100));
+    QVERIFY(!queue.recordGroupPreferenceForLids(100, 999));
 }
 
 QTEST_MAIN(TestDeletionQueueDebounce)

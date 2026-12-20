@@ -96,6 +96,9 @@ public:
     /// Process an A vs B user choice for the given target.
     void recordChoice(int keptLid, int deletedLid, const QString &target);
 
+    /// Record a group preference when both lids resolve to different valid groups.
+    bool recordGroupPreferenceForLids(int keptLid, int deletedLid);
+
     /// Explicit pairwise group preferences (inspectable/manageable by the UI).
     GroupPreferenceManager &groupPreferences() { return m_groupPreferences; }
     const GroupPreferenceManager &groupPreferences() const { return m_groupPreferences; }
