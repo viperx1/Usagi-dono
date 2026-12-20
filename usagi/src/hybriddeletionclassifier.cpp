@@ -381,6 +381,31 @@ double HybridDeletionClassifier::computeWatchRecency(int aid, int eid) const
     return qBound(0.0, std::exp(-daysSince / WATCH_RECENCY_TIME_CONSTANT_DAYS), 1.0);
 }
 
+double HybridDeletionClassifier::computeViewPercentage(int aid) const
+{
+    if (aid <= 0) {
+        return NEUTRAL_FACTOR_VALUE;
+    }
+
+    const QList<int> chain = m_sessionManager.getSeriesChain(aid);
+    int watchedEpisodes = 0;
+    int totalEpisodes = 0;
+    bool hasSession = false;
+
+    for (int chainAid : chain) {
+        if (m_sessionManager.m_sessions.contains(chainAid)) {
+            hasSession = true;
+            watchedEpisodes += m_sessionManager.m_sessions.value(chainAid).watchedEpisodesCount();
+        }
+        totalEpisodes += m_sessionManager.getTotalEpisodesForAnime(chainAid);
+    }
+
+    if (!hasSession || totalEpisodes <= 0) {
+        return NEUTRAL_FACTOR_VALUE;
+    }
+    return qBound(0.0, static_cast<double>(watchedEpisodes) / totalEpisodes, 1.0);
+}
+
 QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost,
                                                               int aid, int eid) const
 {
@@ -394,8 +419,10 @@ QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost,
     // watched more recently; 0.5 when no timestamp is known.
     factors["watch_recency"] = computeWatchRecency(aid, eid);
 
-    // view_percentage: default 0.5 for no-session anime (Q5/Q11)
-    factors["view_percentage"] = 0.5;
+    // view_percentage: procedural fixed-coefficient factor (not learned).
+    // Watched episodes across all chain sessions / total chain episodes;
+    // 0.5 for no-session anime (Q5/Q11).
+    factors["view_percentage"] = computeViewPercentage(aid);
 
     return factors;
 }
@@ -546,7 +573,9 @@ DeletionCandidate HybridDeletionClassifier::classifyTier3(
     c.tier = DeletionTier::LEARNED_PREFERENCE;
     c.factorValues = buildFactors(storageCost, aid, eid);
     const double learnedScore = m_learner.computeScore(c.factorValues);
-    c.learnedScore = learnedScore - watchInfo.penalty;
+    const double viewPenalty = VIEW_PERCENTAGE_FIXED_WEIGHT
+                             * c.factorValues.value("view_percentage", NEUTRAL_FACTOR_VALUE);
+    c.learnedScore = learnedScore - watchInfo.penalty - viewPenalty;
     if (watchInfo.known) {
         c.reason = QString("Score: %1 (watch distance: %2 eps, chain avg %3, penalty -%4)")
             .arg(c.learnedScore, 0, 'f', 2)

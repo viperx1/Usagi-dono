@@ -16,8 +16,7 @@ const QStringList &FactorWeightLearner::factorNames()
 {
     static const QStringList names = {
         QStringLiteral("storage_cost"),
-        QStringLiteral("watch_recency"),
-        QStringLiteral("view_percentage")
+        QStringLiteral("watch_recency")
     };
     return names;
 }

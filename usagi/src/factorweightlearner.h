@@ -9,7 +9,7 @@
  * @brief Manages learned factor weights and processes A vs B choices.
  *
  * Learnable factors:
- *   storage_cost, watch_recency, view_percentage
+ *   storage_cost, watch_recency
  *
  * All weights start at 0.  Each A vs B choice adjusts the weights of
  * factors that meaningfully differ between the two files.

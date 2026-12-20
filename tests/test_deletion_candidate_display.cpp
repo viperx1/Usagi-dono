@@ -305,7 +305,8 @@ void TestDeletionCandidateDisplay::testAnimeRatingNotLearnable()
     QVERIFY(!FactorWeightLearner::factorNames().contains("size_weighted_distance"));
     QVERIFY(!FactorWeightLearner::factorNames().contains("group_status"));
     QVERIFY(!FactorWeightLearner::factorNames().contains("watch_distance"));
-    QCOMPARE(FactorWeightLearner::factorNames().size(), 3);
+    QVERIFY(!FactorWeightLearner::factorNames().contains("view_percentage"));
+    QCOMPARE(FactorWeightLearner::factorNames().size(), 2);
 
     FactorWeightLearner learner;
     learner.ensureTablesExist();
@@ -318,11 +319,13 @@ void TestDeletionCandidateDisplay::testAnimeRatingNotLearnable()
            "VALUES ('group_status', 0.4, 1)");
     q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
            "VALUES ('watch_distance', 0.3, 1)");
+    q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
+           "VALUES ('view_percentage', 0.6, 2)");
     learner.ensureTablesExist();
 
     QVERIFY(q.exec("SELECT COUNT(*) FROM deletion_factor_weights "
                    "WHERE factor IN ('anime_rating', 'size_weighted_distance', "
-                   "'group_status', 'watch_distance')"));
+                   "'group_status', 'watch_distance', 'view_percentage')"));
     QVERIFY(q.next());
     QCOMPARE(q.value(0).toInt(), 0);
 }
@@ -334,15 +337,15 @@ void TestDeletionCandidateDisplay::testRecordChoiceAdjustsWeights()
 
     QMap<QString, double> keptFactors;
     keptFactors["storage_cost"]            = 0.8;
-    keptFactors["watch_recency"]           = 0.5;
+    keptFactors["watch_recency"]           = 0.8;
     keptFactors["view_percentage"]         = 0.8;
 
     QMap<QString, double> deletedFactors;
     deletedFactors["storage_cost"]            = 0.3;
-    deletedFactors["watch_recency"]           = 0.5;
+    deletedFactors["watch_recency"]           = 0.2;
     deletedFactors["view_percentage"]         = 0.2;
 
-    // Single target: only storage_cost may change, even though view_percentage differs.
+    // Single target: only storage_cost may change, even though other factors differ.
     learner.recordChoice(1, 2, "storage_cost", keptFactors, deletedFactors);
 
     QVERIFY(qAbs(learner.getWeight("storage_cost") - 0.1) < 0.001);
@@ -351,9 +354,9 @@ void TestDeletionCandidateDisplay::testRecordChoiceAdjustsWeights()
     QCOMPARE(learner.totalChoicesMade(), 1);
 
     // A second choice targeting another factor adjusts only that factor.
-    learner.recordChoice(3, 4, "view_percentage", keptFactors, deletedFactors);
+    learner.recordChoice(3, 4, "watch_recency", keptFactors, deletedFactors);
     QVERIFY(qAbs(learner.getWeight("storage_cost") - 0.1) < 0.001);
-    QVERIFY(qAbs(learner.getWeight("view_percentage") - 0.1) < 0.001);
+    QVERIFY(qAbs(learner.getWeight("watch_recency") - 0.1) < 0.001);
     QCOMPARE(learner.totalChoicesMade(), 2);
 }
 

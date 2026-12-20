@@ -26,9 +26,12 @@ private slots:
     void testWatchRecencyIsSharedPerEpisode();
     void testWatchRecencyFallsBackToAnime();
     void testWatchRecencyNeutralWhenUnknown();
+    void testViewPercentageNeutralWithoutSession();
+    void testViewPercentageUsesChainTotals();
+    void testViewPercentageProceduralPenalty();
 
 private:
-    void insertAnime(int aid, int eptotal);
+    void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
     void insertFile(int lid, int aid, int eid, int fid, qint64 size,
                     const QString &path, int episodeNumber);
 };
@@ -42,7 +45,7 @@ void TestHybridDeletionFactors::initTestCase()
     QSqlQuery q(db);
     QVERIFY2(q.exec("CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT)"), qPrintable(q.lastError().text()));
     QVERIFY2(q.exec("CREATE TABLE anime ("
-                    "aid INTEGER PRIMARY KEY, nameromaji TEXT, eptotal INTEGER, "
+                    "aid INTEGER PRIMARY KEY, nameromaji TEXT, eptotal INTEGER, episodes INTEGER, "
                     "hidden INTEGER DEFAULT 0, relaidlist TEXT, relaidtype TEXT)"),
              qPrintable(q.lastError().text()));
     QVERIFY2(q.exec("CREATE TABLE episode (eid INTEGER PRIMARY KEY, epno TEXT)"),
@@ -98,13 +101,27 @@ void TestHybridDeletionFactors::cleanup()
     q.exec("DELETE FROM session_watched_episodes");
 }
 
-void TestHybridDeletionFactors::insertAnime(int aid, int eptotal)
+void TestHybridDeletionFactors::insertAnime(int aid, int eptotal, int prequel, int sequel)
 {
+    QStringList relAids;
+    QStringList relTypes;
+    if (prequel > 0) {
+        relAids << QString::number(prequel);
+        relTypes << QStringLiteral("prequel");
+    }
+    if (sequel > 0) {
+        relAids << QString::number(sequel);
+        relTypes << QStringLiteral("sequel");
+    }
+
     QSqlQuery q(QSqlDatabase::database());
-    q.prepare("INSERT INTO anime (aid, nameromaji, eptotal) VALUES (?, ?, ?)");
+    q.prepare("INSERT INTO anime (aid, nameromaji, eptotal, relaidlist, relaidtype) "
+              "VALUES (?, ?, ?, ?, ?)");
     q.addBindValue(aid);
     q.addBindValue(QString("Anime %1").arg(aid));
     q.addBindValue(eptotal);
+    q.addBindValue(relAids.join("'"));
+    q.addBindValue(relTypes.join("'"));
     QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
 }
 
@@ -230,6 +247,69 @@ void TestHybridDeletionFactors::testWatchRecencyNeutralWhenUnknown()
 
     const auto factors = classifier.normalizeFactors(1);
     QCOMPARE(factors.value("watch_recency"), 0.5);
+}
+
+void TestHybridDeletionFactors::testViewPercentageNeutralWithoutSession()
+{
+    insertAnime(1, 12);
+    insertFile(1, 1, 101, 501, 200LL * 1024 * 1024, "/test/nosession.mkv", 1);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const auto factors = classifier.normalizeFactors(1);
+    QCOMPARE(factors.value("view_percentage"), 0.5);
+}
+
+void TestHybridDeletionFactors::testViewPercentageUsesChainTotals()
+{
+    // Anime 10 (10 eps) -> Anime 20 (30 eps): chain total = 40 episodes.
+    insertAnime(10, 10, 0, 20);
+    insertAnime(20, 30, 10, 0);
+    insertFile(102, 20, 202, 602, 200LL * 1024 * 1024, "/test/sequel.mkv", 2);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    sessionManager.startSession(10, 1);
+    for (int ep = 1; ep <= 5; ++ep) {
+        sessionManager.markEpisodeWatched(10, ep);
+    }
+    // Inactive sessions must still contribute to progress.
+    sessionManager.endSession(10);
+
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+    const auto factors = classifier.normalizeFactors(102);
+    QVERIFY(qAbs(factors.value("view_percentage") - (5.0 / 40.0)) < 0.001);
+}
+
+void TestHybridDeletionFactors::testViewPercentageProceduralPenalty()
+{
+    insertAnime(30, 10);
+    insertAnime(31, 10);
+    insertFile(1, 30, 301, 701, 200LL * 1024 * 1024, "/test/full.mkv", 1);
+    insertFile(2, 31, 311, 711, 200LL * 1024 * 1024, "/test/partial.mkv", 1);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    sessionManager.startSession(30, 1);
+    for (int ep = 1; ep <= 10; ++ep) {
+        sessionManager.markEpisodeWatched(30, ep);
+    }
+    sessionManager.endSession(30);
+
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+    const auto fullFactors = classifier.normalizeFactors(1);
+    const auto partialFactors = classifier.normalizeFactors(2);
+    QVERIFY(fullFactors.value("view_percentage") > partialFactors.value("view_percentage"));
+
+    const DeletionCandidate full = classifier.classify(1);
+    const DeletionCandidate partial = classifier.classify(2);
+    // Fixed negative coefficient: higher watched progress lowers keep score.
+    QVERIFY(full.learnedScore < partial.learnedScore);
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

@@ -219,10 +219,6 @@ QString factorPromptReason(const QString &factor)
         return QStringLiteral("Only watch_recency differs (last watched). "
                               "This choice updates only the watch_recency weight.");
     }
-    if (factor == QLatin1String("view_percentage")) {
-        return QStringLiteral("Only view_percentage differs (watch progress). "
-                              "This choice updates only the view_percentage weight.");
-    }
     return QStringLiteral("Only %1 differs. This choice updates only that weight.").arg(factor);
 }
 }

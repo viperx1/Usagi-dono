@@ -71,8 +71,10 @@ private:
     WatchDistanceInfo computeWatchDistanceInfo(int aid, const QString &epno) const;
     double computeStorageCost(qint64 fileSize) const;
     double computeWatchRecency(int aid, int eid) const;
+    double computeViewPercentage(int aid) const;
 
     static constexpr double WATCH_DISTANCE_FIXED_WEIGHT = 0.5;
+    static constexpr double VIEW_PERCENTAGE_FIXED_WEIGHT = 0.5;
     static constexpr qint64 STORAGE_COST_REFERENCE_BYTES = 4LL * 1024 * 1024 * 1024;
     static constexpr double WATCH_RECENCY_TIME_CONSTANT_DAYS = 30.0;
     static constexpr double NEUTRAL_FACTOR_VALUE = 0.5;
