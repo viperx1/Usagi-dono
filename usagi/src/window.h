@@ -404,6 +404,7 @@ private:
 
 	// Track deletion candidate info for history recording (lid -> candidate snapshot)
 	QHash<int, DeletionCandidate> m_pendingDeletionInfo;
+	bool m_deletionInFlight = false;  // A deletion cycle is waiting for its file operation to finish
 	
 	// System tray manager
 	TrayIconManager *trayIconManager;
@@ -581,6 +582,10 @@ private:
     // Icon helper method
     QIcon loadUsagiIcon();  // Loads usagi.png from various paths, falls back to default icon
     
+    // Deletion cycle helper: rebuilds the queue and processes the top candidate.
+    // manualTrigger bypasses the space-threshold check (used by Run Now).
+    void runDeletionCycle(bool manualTrigger);
+
     // Auto-start helper methods
     void setAutoStartEnabled(bool enabled);
     bool isAutoStartEnabled();

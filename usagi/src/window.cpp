@@ -1262,10 +1262,7 @@ Window::Window()
     
     connect(currentChoiceWidget, &CurrentChoiceWidget::runNowRequested,
             this, [this]() {
-        if (deletionQueue) {
-            deletionQueue->rebuild();
-            currentChoiceWidget->refresh();
-        }
+        runDeletionCycle(true);
     });
     
     // Refresh Current Choice tab when queue changes or the tab is opened
@@ -1318,46 +1315,7 @@ Window::Window()
     // Handle deletion cycle requests from WatchSessionManager.
     // DeletionQueue picks the best candidate using HybridDeletionClassifier.
     connect(watchSessionManager, &WatchSessionManager::deletionCycleRequested, this, [this]() {
-        LOG(QString("[Deletion] deletionCycleRequested received: deletionQueue=%1 watchSessionManager=%2")
-            .arg(deletionQueue != nullptr).arg(watchSessionManager != nullptr));
-        if (!deletionQueue || !watchSessionManager) return;
-        
-        deletionQueue->rebuild();
-        
-        const DeletionCandidate *candidate = deletionQueue->next();
-        if (!candidate) {
-            LOG(QString("[Deletion] No deletion candidate available after rebuild"));
-            return;
-        }
-        
-        LOG(QString("[Deletion] Top candidate: lid=%1 tier=%2 score=%3 path='%4'")
-            .arg(candidate->lid).arg(candidate->tier).arg(candidate->learnedScore).arg(candidate->filePath));
-
-        // Procedural tiers (0-3) are auto-deleted without user interaction
-        if (candidate->tier < DeletionTier::LEARNED_PREFERENCE) {
-            LOG(QString("[Deletion] Auto-delete T%1 lid=%2").arg(candidate->tier).arg(candidate->lid));
-            DeletionCandidate info = *candidate;
-            QFileInfo fi(info.filePath);
-            info.fileSize = fi.exists() ? fi.size() : 0;
-            m_pendingDeletionInfo[candidate->lid] = info;
-            watchSessionManager->deleteFile(candidate->lid, watchSessionManager->isActualDeletionEnabled());
-            return;
-        }
-        
-        // Tier 4 (learned preference): show A vs B if untrained/low-confidence
-        if (deletionQueue->needsUserChoice()) {
-            LOG(QString("[Deletion] User choice needed for lid=%1").arg(candidate->lid));
-            if (trayIconManager) trayIconManager->setDeletionAlertVisible(true);
-            return;
-        }
-        
-        // Trained and confident — auto-delete the top candidate
-        LOG(QString("[Deletion] Auto-delete T4 lid=%1 score=%2").arg(candidate->lid).arg(candidate->learnedScore));
-        DeletionCandidate info = *candidate;
-        QFileInfo fi(info.filePath);
-        info.fileSize = fi.exists() ? fi.size() : 0;
-        m_pendingDeletionInfo[candidate->lid] = info;
-        watchSessionManager->deleteFile(candidate->lid, watchSessionManager->isActualDeletionEnabled());
+        runDeletionCycle(false);
     });
     
     
@@ -1384,12 +1342,14 @@ Window::Window()
                         m_pendingDeletions[tag] = QPair<int, int>(result.lid, result.aid);
                     } else {
                         LOG(QString("[Deletion] Cannot update AniDB API - missing fid/ed2k for lid=%1").arg(result.lid));
+                        m_deletionInFlight = false;
                         if (watchSessionManager) {
                             watchSessionManager->onFileDeletionResult(result.lid, result.aid, false);
                         }
                     }
                 } else if (!result.success) {
                     LOG(QString("[Deletion] File deletion failed for lid=%1: %2").arg(result.lid).arg(result.errorMessage));
+                    m_deletionInFlight = false;
                     if (watchSessionManager) {
                         watchSessionManager->onFileDeletionResult(result.lid, result.aid, false);
                     }
@@ -1402,12 +1362,14 @@ Window::Window()
             deletionThread->start();
         } else {
             LOG(QString("[Deletion] ERROR: adbapi is null, cannot delete lid=%1").arg(lid));
+            m_deletionInFlight = false;
         }
     });
     
     // Connect WatchSessionManager fileDeleted signal to refresh UI
     connect(watchSessionManager, &WatchSessionManager::fileDeleted, this, [this](int lid, int aid) {
         LOG(QString("[Window] fileDeleted signal received: lid=%1, aid=%2").arg(lid).arg(aid));
+        m_deletionInFlight = false;
         if (cardManager) {
             QSet<int> lids;
             lids.insert(lid);
@@ -1484,6 +1446,64 @@ Window::Window()
     this->setLayout(layout);
 
 
+}
+
+void Window::runDeletionCycle(bool manualTrigger)
+{
+    if (!deletionQueue || !watchSessionManager) return;
+
+    const QString source = manualTrigger ? QStringLiteral("Run Now")
+                                         : QStringLiteral("deletionCycleRequested");
+    LOG(QString("[Deletion] %1 received: deletionQueue=%2 watchSessionManager=%3 inFlight=%4")
+        .arg(source).arg(deletionQueue != nullptr).arg(watchSessionManager != nullptr)
+        .arg(m_deletionInFlight ? 1 : 0));
+    if (m_deletionInFlight) {
+        LOG(QString("[Deletion] Cycle skipped: a deletion is already in progress"));
+        return;
+    }
+
+    deletionQueue->rebuild();
+
+    const DeletionCandidate *candidate = deletionQueue->next();
+    if (!candidate) {
+        LOG(QString("[Deletion] No deletion candidate available after rebuild"));
+        return;
+    }
+
+    LOG(QString("[Deletion] Top candidate: lid=%1 tier=%2 score=%3 path='%4'")
+        .arg(candidate->lid).arg(candidate->tier).arg(candidate->learnedScore).arg(candidate->filePath));
+
+    auto deleteCandidate = [this](const DeletionCandidate &c) {
+        DeletionCandidate info = c;
+        QFileInfo fi(info.filePath);
+        info.fileSize = fi.exists() ? fi.size() : 0;
+        m_pendingDeletionInfo[info.lid] = info;
+        const bool started = watchSessionManager->deleteFile(
+            info.lid, watchSessionManager->isActualDeletionEnabled());
+        m_deletionInFlight = started;
+        if (!started) {
+            LOG(QString("[Deletion] Failed to start deletion for lid=%1").arg(info.lid));
+        }
+    };
+
+    // Procedural tiers (0-3) are auto-deleted without user interaction.
+    if (candidate->tier < DeletionTier::LEARNED_PREFERENCE) {
+        LOG(QString("[Deletion] Auto-delete T%1 lid=%2").arg(candidate->tier).arg(candidate->lid));
+        deleteCandidate(*candidate);
+        return;
+    }
+
+    // Tier 4 (learned preference): show A vs B if untrained/low-confidence.
+    if (deletionQueue->needsUserChoice()) {
+        LOG(QString("[Deletion] User choice needed for lid=%1").arg(candidate->lid));
+        if (trayIconManager) trayIconManager->setDeletionAlertVisible(true);
+        if (currentChoiceWidget) currentChoiceWidget->refresh();
+        return;
+    }
+
+    // Trained and confident — auto-delete the top candidate.
+    LOG(QString("[Deletion] Auto-delete T4 lid=%1 score=%2").arg(candidate->lid).arg(candidate->learnedScore));
+    deleteCandidate(*candidate);
 }
 
 Window::~Window()
@@ -3147,6 +3167,7 @@ void Window::getNotifyMylistAdd(QString tag, int code)
         
         LOG(QString("[Window] Received API confirmation (code 311) for file deletion lid=%1, aid=%2 - notifying WatchSessionManager")
             .arg(lid).arg(aid));
+        m_deletionInFlight = false;
         
         // Now that API has confirmed the deletion, notify WatchSessionManager
         // This will trigger the next deletion if space is still below threshold
