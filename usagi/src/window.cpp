@@ -2110,6 +2110,7 @@ void Window::continueMylistLoadingAfterAllAnimePreload()
 
 void Window::loadAnimeAlternativeTitlesForFilteringChunked(std::function<void()> onDone)
 {
+    const MainThreadPhaseGuard phaseGuard("Window::loadAnimeAlternativeTitlesForFiltering");
     animeAlternativeTitlesCache.clear();
     m_altTitlesDoneCallback = std::move(onDone);
     m_pendingAltTitleAids.clear();
@@ -2609,8 +2610,13 @@ void unknown_files_::setBulkInsert(bool enabled)
     }
     m_bulkInsert = enabled;
     if (!enabled) {
-        // Perform a single layout pass once the whole batch has been inserted.
-        doItemsLayout();
+        if (isVisible()) {
+            // Perform a single layout pass once the whole batch has been inserted.
+            doItemsLayout();
+        } else {
+            m_firstVisibleRow = -1;
+            m_lastVisibleRow = -1;
+        }
     }
 }
 
@@ -2620,6 +2626,23 @@ void unknown_files_::doItemsLayout()
         return;
     }
     QTableWidget::doItemsLayout();
+    if (!m_inCellWidgetUpdate) {
+        updateVisibleCellWidgets(true);
+    }
+}
+
+void unknown_files_::updateEditorGeometries()
+{
+    // Handled by updateVisibleCellWidgets() for the visible row range only;
+    // the base implementation iterates every cell widget (O(total rows)).
+}
+
+void unknown_files_::rowsInserted(const QModelIndex &parent, int start, int end)
+{
+    QTableWidget::rowsInserted(parent, start, end);
+    if (!m_bulkInsert && isVisible() && !m_inCellWidgetUpdate) {
+        updateVisibleCellWidgets(true);
+    }
 }
 
 QRect unknown_files_::visualRect(const QModelIndex &index) const
@@ -2628,6 +2651,143 @@ QRect unknown_files_::visualRect(const QModelIndex &index) const
         return QRect();
     }
     return QTableWidget::visualRect(index);
+}
+
+void unknown_files_::setCellWidgetsRowVisible(int row, bool visible)
+{
+    if (row < 0 || row >= rowCount()) {
+        return;
+    }
+    for (int col = 0; col < columnCount(); ++col) {
+        QWidget *widget = cellWidget(row, col);
+        if (!widget) {
+            continue;
+        }
+        if (visible) {
+            if (widget->isHidden()) {
+                widget->show();
+            }
+        } else if (!widget->isHidden()) {
+            widget->hide();
+        }
+    }
+}
+
+void unknown_files_::updateVisibleCellWidgets(bool force)
+{
+    if (m_inCellWidgetUpdate) {
+        return;
+    }
+    m_inCellWidgetUpdate = true;
+    auto guardReset = qScopeGuard([this]() { m_inCellWidgetUpdate = false; });
+
+    const int rows = rowCount();
+    if (rows == 0) {
+        m_firstVisibleRow = -1;
+        m_lastVisibleRow = -1;
+        return;
+    }
+
+    if (!isVisible()) {
+        // Cell widgets are hidden as they are created while the table is not
+        // visible; just reset the tracked range.
+        m_firstVisibleRow = -1;
+        m_lastVisibleRow = -1;
+        return;
+    }
+
+    int first = rowAt(0);
+    if (first < 0) {
+        first = 0;
+    }
+    int last = rowAt(viewport()->height() - 1);
+    if (last < 0) {
+        last = rows - 1;
+    }
+    if (last < first) {
+        last = first;
+    }
+
+    const bool rangeChanged = (first != m_firstVisibleRow || last != m_lastVisibleRow);
+    if (!force && !rangeChanged) {
+        return;
+    }
+
+    if (m_firstVisibleRow >= 0) {
+        for (int row = m_firstVisibleRow; row <= m_lastVisibleRow; ++row) {
+            if (row < first || row > last) {
+                setCellWidgetsRowVisible(row, false);
+            }
+        }
+    }
+
+    for (int row = first; row <= last && row < rows; ++row) {
+        const int y = rowViewportPosition(row);
+        const int h = rowHeight(row);
+        for (int col = 0; col < columnCount(); ++col) {
+            QWidget *widget = cellWidget(row, col);
+            if (!widget) {
+                continue;
+            }
+            const int x = columnViewportPosition(col);
+            const int w = columnWidth(col);
+            widget->setGeometry(x, y, w, h);
+            if (widget->isHidden()) {
+                widget->show();
+            }
+        }
+    }
+
+    m_firstVisibleRow = first;
+    m_lastVisibleRow = last;
+}
+
+void unknown_files_::applyCellWidgetVisibilityForRow(int row)
+{
+    if (m_bulkInsert) {
+        // Still hide row widgets if the table is not visible; geometry is
+        // assigned later when the view becomes visible.
+        if (!isVisible()) {
+            setCellWidgetsRowVisible(row, false);
+        }
+        return;
+    }
+    const bool visible = isVisible() && m_firstVisibleRow >= 0
+        && row >= m_firstVisibleRow && row <= m_lastVisibleRow;
+    if (visible) {
+        const int y = rowViewportPosition(row);
+        const int h = rowHeight(row);
+        for (int col = 0; col < columnCount(); ++col) {
+            QWidget *widget = cellWidget(row, col);
+            if (!widget) {
+                continue;
+            }
+            widget->setGeometry(columnViewportPosition(col), y, columnWidth(col), h);
+            if (widget->isHidden()) {
+                widget->show();
+            }
+        }
+    } else {
+        setCellWidgetsRowVisible(row, false);
+    }
+}
+
+void unknown_files_::showEvent(QShowEvent *event)
+{
+    QTableWidget::showEvent(event);
+    updateVisibleCellWidgets(true);
+}
+
+void unknown_files_::resizeEvent(QResizeEvent *event)
+{
+    QTableWidget::resizeEvent(event);
+    updateVisibleCellWidgets(true);
+}
+
+void unknown_files_::scrollContentsBy(int dx, int dy)
+{
+    QTableWidget::scrollContentsBy(dx, dy);
+    updateVisibleCellWidgets(false);
 }
 
 void unknown_files_::mouseDoubleClickEvent(QMouseEvent *event)
@@ -2775,6 +2935,7 @@ void Window::getNotifyLogAppend(QString str)
 			}
 			QString chunk = m_pendingLogBuffer;
 			m_pendingLogBuffer.clear();
+			const MainThreadPhaseGuard phaseGuard("Window::flushLogBuffer");
 			logOutput->appendPlainText(chunk);
 		});
 	}

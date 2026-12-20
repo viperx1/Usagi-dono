@@ -1,4 +1,5 @@
 #include "virtualflowlayout.h"
+#include "mainlooppping.h"
 #include "animecard.h"  // For accessing AnimeCard methods
 #include "logger.h"
 #include <QScrollBar>
@@ -147,6 +148,7 @@ VirtualFlowLayout::VirtualFlowLayout(QWidget *parent)
     m_deferredUpdateTimer->setSingleShot(true);
     m_deferredUpdateTimer->setInterval(100);  // 100ms delay
     connect(m_deferredUpdateTimer, &QTimer::timeout, this, [this]() {
+        const MainThreadPhaseGuard phaseGuard("VirtualFlowLayout::deferredUpdate");
         int savedScrollY = saveScrollPosition();
         
         m_cachedFirstVisible = -1;

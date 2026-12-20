@@ -259,6 +259,8 @@ void UnknownFilesManager::insertFile(const QString& filename, const QString& fil
             emit logMessage("ERROR: Could not find row for filepath");
         }
     });
+
+    m_tableWidget->applyCellWidgetVisibilityForRow(row);
 }
 
 void UnknownFilesManager::onAnimeSearchChanged(const QString& filepath, const QString& searchText, 

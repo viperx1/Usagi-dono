@@ -1,5 +1,6 @@
 #include "directorywatcher.h"
 #include "logger.h"
+#include "mainlooppping.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QDirIterator>
@@ -124,6 +125,7 @@ DirectoryWatcher::~DirectoryWatcher()
 
 void DirectoryWatcher::startWatching(const QString &directory)
 {
+    const MainThreadPhaseGuard phaseGuard("DirectoryWatcher::startWatching");
     if (directory.isEmpty() || !QDir(directory).exists()) {
         LOG("DirectoryWatcher: Invalid directory: " + directory);
         return;
@@ -163,6 +165,8 @@ void DirectoryWatcher::stopWatching()
     m_isWatching = false;
     m_debounceTimer->stop();
     m_initialScanTimer->stop();
+    m_pendingWatchDirs.clear();
+    m_pendingWatchDirSet.clear();
     
     LOG("DirectoryWatcher: Stopped watching");
 }
@@ -259,6 +263,7 @@ void DirectoryWatcher::onScanComplete(const QStringList &newFiles, const QString
                                       const QHash<QString, qint64> &newFileSizes,
                                       const QStringList &directories)
 {
+    const MainThreadPhaseGuard phaseGuard("DirectoryWatcher::onScanComplete");
     const QStringList watchedFilesList = m_watcher->files();
     const QSet<QString> currentlyWatchedFiles(watchedFilesList.begin(), watchedFilesList.end());
     const QStringList watchedDirsList = m_watcher->directories();
@@ -267,10 +272,17 @@ void DirectoryWatcher::onScanComplete(const QStringList &newFiles, const QString
     // Watch directories rather than every individual file. This keeps deletion
     // detection working while avoiding tens of thousands of per-file watcher
     // registrations on large collections (e.g. 8k+ files in 142 directories).
+    // Adding paths can block on slow/network drives, so do it incrementally
+    // across event-loop turns instead of stalling the main thread here.
     for (const QString &dir : directories) {
-        if (!currentlyWatchedDirs.contains(dir)) {
-            m_watcher->addPath(dir);
+        if (!currentlyWatchedDirs.contains(dir) && !m_pendingWatchDirSet.contains(dir)) {
+            m_pendingWatchDirs.append(dir);
+            m_pendingWatchDirSet.insert(dir);
         }
+    }
+    if (!m_pendingWatchDirs.isEmpty() && !m_watchAddScheduled) {
+        m_watchAddScheduled = true;
+        QTimer::singleShot(0, this, &DirectoryWatcher::processPendingWatchDirs);
     }
 
     // Handle deleted files
@@ -333,6 +345,31 @@ void DirectoryWatcher::onScanComplete(const QStringList &newFiles, const QString
     // Emit batch signal with all new files
     LOG(QString("DirectoryWatcher: Emitting newFilesDetected signal with %1 files").arg(newFiles.size()));
     emit newFilesDetected(newFiles);
+}
+
+void DirectoryWatcher::processPendingWatchDirs()
+{
+    m_watchAddScheduled = false;
+    if (m_pendingWatchDirs.isEmpty()) {
+        return;
+    }
+
+    const MainThreadPhaseGuard phaseGuard("DirectoryWatcher::processPendingWatchDirs");
+    QElapsedTimer chunkTimer;
+    chunkTimer.start();
+    while (!m_pendingWatchDirs.isEmpty()) {
+        const QString dir = m_pendingWatchDirs.takeFirst();
+        m_pendingWatchDirSet.remove(dir);
+        m_watcher->addPath(dir);
+        if (chunkTimer.elapsed() >= 25 && !m_pendingWatchDirs.isEmpty()) {
+            break;
+        }
+    }
+
+    if (!m_pendingWatchDirs.isEmpty() && !m_watchAddScheduled) {
+        m_watchAddScheduled = true;
+        QTimer::singleShot(0, this, &DirectoryWatcher::processPendingWatchDirs);
+    }
 }
 
 void DirectoryWatcher::loadProcessedFiles()

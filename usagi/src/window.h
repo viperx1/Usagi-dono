@@ -106,9 +106,19 @@ public:
     // Defer expensive per-row view layout while inserting many rows in chunks.
     void setBulkInsert(bool enabled);
     void doItemsLayout() override;
+    void updateEditorGeometries() override;
+    void rowsInserted(const QModelIndex &parent, int start, int end) override;
     QRect visualRect(const QModelIndex &index) const override;
+
+    // Only cell widgets for rows in the viewport are shown; the rest are
+    // hidden so painting does not traverse tens of thousands of hidden widgets.
+    void updateVisibleCellWidgets(bool force = false);
+    void applyCellWidgetVisibilityForRow(int row);
     
 protected:
+    void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void scrollContentsBy(int dx, int dy) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     
@@ -120,7 +130,11 @@ private:
     // Helper method to check file existence and auto-remove if missing
     bool checkFileExistsOrRemove(int row, const QString& filePath, Window* window);
 
+    void setCellWidgetsRowVisible(int row, bool visible);
     bool m_bulkInsert = false;
+    bool m_inCellWidgetUpdate = false;
+    int m_firstVisibleRow = -1;
+    int m_lastVisibleRow = -1;
 };
 
 // Worker thread for loading mylist anime IDs

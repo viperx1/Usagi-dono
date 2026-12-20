@@ -1,5 +1,6 @@
 // API definition available at https://wiki.anidb.net/UDP_API_Definition
 #include "anidbapi.h"
+#include "mainlooppping.h"
 #include "logger.h"
 #include <cmath>
 #include <map>
@@ -3008,6 +3009,7 @@ QString AniDBApi::GetRequestedExportTemplate()
 
 int AniDBApi::Send(QString str, QString /*msgtype*/, QString tag)
 {
+	const MainThreadPhaseGuard phaseGuard("AniDBApi::Send");
 	// Ensure socket is created
 	if(Socket == nullptr)
 	{
@@ -3069,6 +3071,7 @@ int AniDBApi::Send(QString str, QString /*msgtype*/, QString tag)
 
 int AniDBApi::Recv()
 {
+	const MainThreadPhaseGuard phaseGuard("AniDBApi::Recv");
 	if(Socket == nullptr)
 	{
 		return 0;
@@ -3122,6 +3125,7 @@ bool AniDBApi::LoggedIn()
 
 int AniDBApi::SendPacket()
 {
+    const MainThreadPhaseGuard phaseGuard("AniDBApi::SendPacket");
     // Check for timeout and handle retry logic
     if(waitingForReply.hasTimedOut(10000))
     {

@@ -75,8 +75,12 @@ private:
     QThread *m_scanThread;
     bool m_scanInProgress;
     QMutex m_mutex;
+    QStringList m_pendingWatchDirs;
+    QSet<QString> m_pendingWatchDirSet;
+    bool m_watchAddScheduled = false;
     
     void scanDirectory();
+    void processPendingWatchDirs();
     void loadProcessedFiles();
     void saveProcessedFiles(const QStringList &filePaths, const QHash<QString, qint64> &fileSizes);
 };
