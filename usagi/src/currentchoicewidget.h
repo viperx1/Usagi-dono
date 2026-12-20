@@ -69,8 +69,11 @@ private slots:
     void onRunNowClicked();
     void onPauseClicked();
     void onResetWeightsClicked();
+    void onAddGroupPreferenceClicked();
     void onRemoveGroupPreferenceClicked();
     void onClearGroupPreferencesClicked();
+    void onPreferGroupAClicked();
+    void onPreferGroupBClicked();
     void onQueueItemClicked(QTreeWidgetItem *item, int column);
     void onHistoryItemClicked(QTreeWidgetItem *item, int column);
     void onHistoryFilterChanged();
@@ -95,7 +98,11 @@ private:
     void populateHistory();
     void clearAvsB();
     void showCandidateInAvsB(const DeletionCandidate &c, bool isLocked);
-    void showCandidatePair(const DeletionCandidate &a, const DeletionCandidate &b);
+    void showCandidatePair(const DeletionCandidate &a, const DeletionCandidate &b,
+                           const QString &promptReason = QString());
+    void updateGroupPreferenceButtons(const DeletionCandidate &a,
+                                      const DeletionCandidate *b);
+    void recordGroupPreferenceFromChoice(bool preferA);
     DeletionCandidate queryFileDetails(int lid) const;
 
     void clearCards();
@@ -149,6 +156,8 @@ private:
     QPushButton *m_deleteBButton;
     QPushButton *m_skipButton;
     QPushButton *m_backToQueueButton;
+    QPushButton *m_preferGroupAButton;
+    QPushButton *m_preferGroupBButton;
 
     // ── Weights ──
     QGroupBox *m_weightsGroupBox;
@@ -161,6 +170,9 @@ private:
     QLabel *m_groupPrefsSummaryLabel;
     QTreeWidget *m_groupEdgeTree;
     QTreeWidget *m_groupRankingTree;
+    QComboBox *m_groupPrefHigherCombo;
+    QComboBox *m_groupPrefLowerCombo;
+    QPushButton *m_addGroupPrefButton;
     QPushButton *m_removeGroupPrefButton;
     QPushButton *m_clearGroupPrefsButton;
 

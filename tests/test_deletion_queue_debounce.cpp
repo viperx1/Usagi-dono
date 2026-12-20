@@ -27,6 +27,8 @@ private slots:
     void testRebuildCancelsPendingSchedule();
     void testDebounceConstant();
     void testRecordGroupPreferenceForLids();
+    void testSortHonorsGroupPreferences();
+    void testSortKeepsProceduralTiersFirst();
 
 private:
     void setupDatabase();
@@ -189,6 +191,80 @@ void TestDeletionQueueDebounce::testRecordGroupPreferenceForLids()
     // Same group / invalid lids do not create a preference.
     QVERIFY(!queue.recordGroupPreferenceForLids(100, 100));
     QVERIFY(!queue.recordGroupPreferenceForLids(100, 999));
+}
+
+void TestDeletionQueueDebounce::testSortHonorsGroupPreferences()
+{
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+
+    auto makeCandidate = [](int lid, int gid, double score) {
+        DeletionCandidate c;
+        c.lid = lid;
+        c.gid = gid;
+        c.tier = DeletionTier::LEARNED_PREFERENCE;
+        c.learnedScore = score;
+        return c;
+    };
+    auto lids = [](const QList<DeletionCandidate> &candidates) {
+        QList<int> out;
+        for (const auto &c : candidates) out.append(c.lid);
+        return out;
+    };
+
+    // gid 10 is preferred over gid 20, even though its file has the lowest score.
+    QList<DeletionCandidate> pair = {
+        makeCandidate(1, 10, -3.0),
+        makeCandidate(2, 20, -1.0),
+    };
+    DeletionQueue::sortCandidatesForDeletion(pair, prefs);
+    QCOMPARE(lids(pair), QList<int>({1, 2}));  // No preference yet: score order.
+
+    QVERIFY(prefs.recordPreference(10, 20));
+    DeletionQueue::sortCandidatesForDeletion(pair, prefs);
+    QCOMPARE(lids(pair), QList<int>({2, 1}));
+
+    // Transitive ranking (10 > 20 > 30) and an unrelated group that
+    // interleaves by score.
+    prefs.clearPreferences();
+    QVERIFY(prefs.recordPreference(10, 20));
+    QVERIFY(prefs.recordPreference(20, 30));
+    QList<DeletionCandidate> chain = {
+        makeCandidate(1, 10, -9.0),
+        makeCandidate(2, 20, -5.0),
+        makeCandidate(3, 30, -1.0),
+        makeCandidate(4, 40, -3.0),
+    };
+    DeletionQueue::sortCandidatesForDeletion(chain, prefs);
+    QCOMPARE(lids(chain), QList<int>({4, 3, 2, 1}));
+    prefs.clearPreferences();
+}
+
+void TestDeletionQueueDebounce::testSortKeepsProceduralTiersFirst()
+{
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+    QVERIFY(prefs.recordPreference(10, 20));
+
+    DeletionCandidate procedural;
+    procedural.lid = 1;
+    procedural.gid = 20;
+    procedural.tier = DeletionTier::HIDDEN_ANIME;
+    procedural.learnedScore = 0.0;
+
+    DeletionCandidate learned;
+    learned.lid = 2;
+    learned.gid = 10;
+    learned.tier = DeletionTier::LEARNED_PREFERENCE;
+    learned.learnedScore = -100.0;
+
+    QList<DeletionCandidate> candidates = {learned, procedural};
+    DeletionQueue::sortCandidatesForDeletion(candidates, prefs);
+    QCOMPARE(candidates[0].lid, 1);
+    QCOMPARE(candidates[1].lid, 2);
+    prefs.clearPreferences();
 }
 
 QTEST_MAIN(TestDeletionQueueDebounce)

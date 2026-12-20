@@ -93,6 +93,13 @@ public:
     /// Normalized factor values for a lid (used for logging/learning).
     QMap<QString, double> factorsFor(int lid) const;
 
+    /// Sort candidates for deletion order: tier, then learned score, while
+    /// honoring explicit transitive group preferences within Tier 4. Files
+    /// from a lower-ranked group are placed before files from a preferred
+    /// group; unrelated groups still interleave by keep-score.
+    static void sortCandidatesForDeletion(QList<DeletionCandidate> &candidates,
+                                          const GroupPreferenceManager &prefs);
+
     /// Process an A vs B user choice for the given target.
     void recordChoice(int keptLid, int deletedLid, const QString &target);
 

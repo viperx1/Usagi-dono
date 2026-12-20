@@ -8,8 +8,12 @@
 #include <QSqlQuery>
 #include <QSqlError>
 #include <QThread>
+#include <QHash>
+#include <QSet>
 #include <algorithm>
 #include <cmath>
+#include <queue>
+#include <vector>
 
 DeletionQueue::DeletionQueue(HybridDeletionClassifier &classifier,
                              DeletionLockManager &lockManager,
@@ -100,20 +104,7 @@ void DeletionQueue::rebuild()
             .arg(m_candidates.size()).arg(m_lockedFiles.size()).arg(m_protectedCount));
     }
 
-    std::sort(m_candidates.begin(), m_candidates.end(),
-              [this](const DeletionCandidate &a, const DeletionCandidate &b) {
-        if (a.tier != b.tier) return a.tier < b.tier;
-        if (std::abs(a.learnedScore - b.learnedScore) > 1e-9) {
-            return a.learnedScore < b.learnedScore;
-        }
-        // Same-episode explicit group preference breaks exact score ties:
-        // the lower-ranked group's file is deleted first.
-        if (a.eid == b.eid && a.gid > 0 && b.gid > 0 && a.gid != b.gid) {
-            if (m_groupPreferences.isHigher(a.gid, b.gid)) return false;
-            if (m_groupPreferences.isHigher(b.gid, a.gid)) return true;
-        }
-        return a.lid < b.lid;
-    });
+    sortCandidatesForDeletion(m_candidates, m_groupPreferences);
     std::sort(m_lockedFiles.begin(), m_lockedFiles.end());
 
     LOG(QString("DeletionQueue: rebuilt — %1 candidates, %2 locked, %3 protected")
@@ -319,6 +310,172 @@ void DeletionQueue::unlockEpisode(int eid)
 QMap<QString, double> DeletionQueue::factorsFor(int lid) const
 {
     return m_classifier.normalizeFactors(lid);
+}
+
+void DeletionQueue::sortCandidatesForDeletion(QList<DeletionCandidate> &candidates,
+                                              const GroupPreferenceManager &prefs)
+{
+    std::sort(candidates.begin(), candidates.end(),
+              [](const DeletionCandidate &a, const DeletionCandidate &b) {
+        if (a.tier != b.tier) return a.tier < b.tier;
+        if (a.learnedScore != b.learnedScore) return a.learnedScore < b.learnedScore;
+        return a.lid < b.lid;
+    });
+
+    // Group preferences only change the intra-tier order of Tier 4 candidates.
+    // Procedural tiers always run first and are not affected.
+    int sliceStart = -1;
+    int sliceEnd = candidates.size();
+    for (int i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].tier == DeletionTier::LEARNED_PREFERENCE) {
+            sliceStart = i;
+            break;
+        }
+    }
+    if (sliceStart < 0) return;
+    for (int i = sliceStart; i < candidates.size(); ++i) {
+        if (candidates[i].tier != DeletionTier::LEARNED_PREFERENCE) {
+            sliceEnd = i;
+            break;
+        }
+    }
+    const int sliceSize = sliceEnd - sliceStart;
+    if (sliceSize < 2) return;
+
+    QHash<int, QList<int>> indicesByGid;
+    for (int k = 0; k < sliceSize; ++k) {
+        const int index = sliceStart + k;
+        const int gid = candidates[index].gid;
+        if (gid > 0) {
+            indicesByGid[gid].append(index);
+        }
+    }
+    if (indicesByGid.size() < 2) return;
+
+    // Load direct preference edges once and compute reachability locally.
+    QHash<int, QList<int>> lowerAdjacency;
+    const QList<QPair<int, int>> edges = prefs.allPreferences();
+    for (const auto &edge : edges) {
+        if (edge.first > 0 && edge.second > 0 && edge.first != edge.second) {
+            lowerAdjacency[edge.first].append(edge.second);
+        }
+    }
+    auto isPreferredOver = [&lowerAdjacency](int higherGid, int lowerGid) {
+        if (higherGid <= 0 || lowerGid <= 0 || higherGid == lowerGid) return false;
+        QSet<int> visited;
+        QList<int> queue;
+        visited.insert(higherGid);
+        queue.append(higherGid);
+        while (!queue.isEmpty()) {
+            const int node = queue.takeFirst();
+            const QList<int> lowers = lowerAdjacency.value(node);
+            for (int next : lowers) {
+                if (next == lowerGid) return true;
+                if (!visited.contains(next)) {
+                    visited.insert(next);
+                    queue.append(next);
+                }
+            }
+        }
+        return false;
+    };
+
+    // A file from a lower-ranked group must be deleted before any file from a
+    // higher-ranked group. pending[gid] is the number of lower-ranked groups
+    // (present in this tier) that must be fully emitted first.
+    QHash<int, int> pending;
+    QHash<int, QList<int>> unlocks;
+    const QList<int> gids = indicesByGid.keys();
+    for (int higherGid : gids) {
+        for (int lowerGid : gids) {
+            if (higherGid == lowerGid) continue;
+            if (isPreferredOver(higherGid, lowerGid)) {
+                pending[higherGid] += 1;
+                unlocks[lowerGid].append(higherGid);
+            }
+        }
+    }
+
+    QHash<int, int> remaining;
+    for (auto it = indicesByGid.constBegin(); it != indicesByGid.constEnd(); ++it) {
+        remaining.insert(it.key(), it.value().size());
+    }
+
+    struct HeapEntry {
+        int index;
+    };
+    auto lowerPriority = [&candidates](const HeapEntry &lhs, const HeapEntry &rhs) {
+        const DeletionCandidate &a = candidates[lhs.index];
+        const DeletionCandidate &b = candidates[rhs.index];
+        if (a.learnedScore != b.learnedScore) return a.learnedScore > b.learnedScore;
+        return a.lid > b.lid;
+    };
+    std::priority_queue<HeapEntry, std::vector<HeapEntry>, decltype(lowerPriority)>
+        heap(lowerPriority);
+
+    for (int k = 0; k < sliceSize; ++k) {
+        const int index = sliceStart + k;
+        if (candidates[index].gid <= 0) {
+            heap.push({index});
+        }
+    }
+    for (auto it = indicesByGid.constBegin(); it != indicesByGid.constEnd(); ++it) {
+        if (pending.value(it.key(), 0) == 0) {
+            for (int index : it.value()) {
+                heap.push({index});
+            }
+        }
+    }
+
+    QList<int> orderedIndices;
+    orderedIndices.reserve(sliceSize);
+    std::vector<char> emitted(sliceSize, 0);
+    while (!heap.empty()) {
+        const HeapEntry entry = heap.top();
+        heap.pop();
+        orderedIndices.append(entry.index);
+        emitted[entry.index - sliceStart] = 1;
+
+        const int gid = candidates[entry.index].gid;
+        if (gid <= 0 || !indicesByGid.contains(gid)) continue;
+        const int left = remaining.value(gid, 0) - 1;
+        remaining[gid] = left;
+        if (left != 0) continue;
+        for (int higherGid : unlocks.value(gid)) {
+            const int stillPending = pending.value(higherGid, 0) - 1;
+            pending[higherGid] = stillPending;
+            if (stillPending == 0) {
+                for (int index : indicesByGid.value(higherGid)) {
+                    heap.push({index});
+                }
+            }
+        }
+    }
+
+    // Defensive fallback for corrupt/cyclic preference data: append anything
+    // left over in score order rather than dropping candidates.
+    if (orderedIndices.size() < sliceSize) {
+        QList<int> leftover;
+        for (int k = 0; k < sliceSize; ++k) {
+            if (!emitted[k]) leftover.append(sliceStart + k);
+        }
+        std::sort(leftover.begin(), leftover.end(), [&candidates](int lhs, int rhs) {
+            const DeletionCandidate &a = candidates[lhs];
+            const DeletionCandidate &b = candidates[rhs];
+            if (a.learnedScore != b.learnedScore) return a.learnedScore < b.learnedScore;
+            return a.lid < b.lid;
+        });
+        orderedIndices.append(leftover);
+    }
+
+    QList<DeletionCandidate> reordered;
+    reordered.reserve(sliceSize);
+    for (int index : orderedIndices) {
+        reordered.append(candidates[index]);
+    }
+    for (int k = 0; k < sliceSize; ++k) {
+        candidates[sliceStart + k] = reordered[k];
+    }
 }
 
 bool DeletionQueue::recordGroupPreferenceForLids(int keptLid, int deletedLid)

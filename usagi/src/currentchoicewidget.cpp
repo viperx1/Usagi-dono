@@ -189,6 +189,10 @@ void CurrentChoiceWidget::setupAvsBGroupBox()
     m_skipButton    = new QPushButton("Skip");
     m_backToQueueButton = new QPushButton("Back to queue");
     m_backToQueueButton->setVisible(false);
+    m_preferGroupAButton = new QPushButton("Prefer group A");
+    m_preferGroupBButton = new QPushButton("Prefer group B");
+    m_preferGroupAButton->setVisible(false);
+    m_preferGroupBButton->setVisible(false);
 
     connect(m_deleteAButton, &QPushButton::clicked, this, &CurrentChoiceWidget::onDeleteAClicked);
     connect(m_deleteBButton, &QPushButton::clicked, this, &CurrentChoiceWidget::onDeleteBClicked);
@@ -197,7 +201,13 @@ void CurrentChoiceWidget::setupAvsBGroupBox()
         m_readOnlyMode = false;
         refresh();
     });
+    connect(m_preferGroupAButton, &QPushButton::clicked,
+            this, &CurrentChoiceWidget::onPreferGroupAClicked);
+    connect(m_preferGroupBButton, &QPushButton::clicked,
+            this, &CurrentChoiceWidget::onPreferGroupBClicked);
 
+    btnRow->addWidget(m_preferGroupAButton);
+    btnRow->addWidget(m_preferGroupBButton);
     btnRow->addStretch();
     btnRow->addWidget(m_deleteAButton);
     btnRow->addWidget(m_deleteBButton);
@@ -236,6 +246,24 @@ void CurrentChoiceWidget::setupGroupPreferencesGroupBox()
     m_groupPrefsSummaryLabel = new QLabel("No group preferences recorded.");
     m_groupPrefsSummaryLabel->setStyleSheet("color: #888;");
     lay->addWidget(m_groupPrefsSummaryLabel);
+
+    QHBoxLayout *addRow = new QHBoxLayout;
+    addRow->addWidget(new QLabel("Prefer"));
+    m_groupPrefHigherCombo = new QComboBox;
+    m_groupPrefHigherCombo->setMinimumWidth(180);
+    m_groupPrefHigherCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    addRow->addWidget(m_groupPrefHigherCombo, 1);
+    addRow->addWidget(new QLabel("over"));
+    m_groupPrefLowerCombo = new QComboBox;
+    m_groupPrefLowerCombo->setMinimumWidth(180);
+    m_groupPrefLowerCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    addRow->addWidget(m_groupPrefLowerCombo, 1);
+    m_addGroupPrefButton = new QPushButton("Add preference");
+    connect(m_addGroupPrefButton, &QPushButton::clicked,
+            this, &CurrentChoiceWidget::onAddGroupPreferenceClicked);
+    addRow->addWidget(m_addGroupPrefButton);
+    addRow->addStretch();
+    lay->addLayout(addRow);
 
     QHBoxLayout *treesRow = new QHBoxLayout;
 
@@ -383,6 +411,7 @@ void CurrentChoiceWidget::populateAvsB(const DeletionCandidate &a, const Deletio
     m_infoALabel->setText(QString("[A] %1\n%2").arg(a.filePath, formatFileDetails(a)));
     showCardForSide(b.aid, m_sideBLayout, m_cardB);
     m_infoBLabel->setText(QString("[B] %1\n%2").arg(b.filePath, formatFileDetails(b)));
+    updateGroupPreferenceButtons(a, &b);
 
     m_deleteAButton->setVisible(true);
     m_deleteAButton->setText("Delete A");
@@ -412,6 +441,7 @@ void CurrentChoiceWidget::populateAvsBSingleConfirmation(const DeletionCandidate
     showCardForSide(candidate.aid, m_sideALayout, m_cardA);
     m_infoALabel->setText(QString("%1\n%2").arg(candidate.filePath, formatFileDetails(candidate)));
     m_infoBLabel->setText("");
+    updateGroupPreferenceButtons(candidate, nullptr);
 
     m_deleteAButton->setVisible(true);
     m_deleteAButton->setText("Yes");
@@ -438,6 +468,7 @@ void CurrentChoiceWidget::populateAvsBReadOnly(const DeletionHistoryEntry &entry
     m_infoBLabel->setText(entry.replacedByLid > 0
                           ? QString("Replaced by lid %1").arg(entry.replacedByLid)
                           : "[File no longer present]");
+    updateGroupPreferenceButtons(DeletionCandidate(), nullptr);
 
     m_deleteAButton->setVisible(false);
     m_deleteBButton->setVisible(false);
@@ -457,6 +488,7 @@ void CurrentChoiceWidget::clearAvsB()
     m_avsbStatusLabel->setText("No pending choice");
     m_infoALabel->setText("");
     m_infoBLabel->setText("");
+    updateGroupPreferenceButtons(DeletionCandidate(), nullptr);
     m_deleteAButton->setVisible(false);
     m_deleteAButton->setText("Delete A");
     m_deleteBButton->setVisible(false);
@@ -514,6 +546,28 @@ void CurrentChoiceWidget::populateGroupPreferences()
         return name.isEmpty() ? QStringLiteral("Group %1").arg(gid) : name;
     };
 
+    QList<int> selectableGids = names.keys();
+    std::sort(selectableGids.begin(), selectableGids.end(), [&nameFor](int a, int b) {
+        const int nameCmp = QString::localeAwareCompare(nameFor(a), nameFor(b));
+        if (nameCmp != 0) return nameCmp < 0;
+        return a < b;
+    });
+    auto fillGroupCombo = [&](QComboBox *combo) {
+        const int previousGid = combo->currentData().toInt();
+        combo->blockSignals(true);
+        combo->clear();
+        for (int gid : selectableGids) {
+            combo->addItem(nameFor(gid), gid);
+        }
+        int index = combo->findData(previousGid);
+        if (index < 0 && combo->count() > 0) index = 0;
+        combo->setCurrentIndex(index);
+        combo->blockSignals(false);
+    };
+    fillGroupCombo(m_groupPrefHigherCombo);
+    fillGroupCombo(m_groupPrefLowerCombo);
+    m_addGroupPrefButton->setEnabled(selectableGids.size() >= 2);
+
     const GroupPreferenceManager &prefs = m_queue.groupPreferences();
     QList<QPair<int, int>> edges = prefs.allPreferences();
     std::sort(edges.begin(), edges.end(), [&nameFor](const QPair<int, int> &a,
@@ -551,11 +605,12 @@ void CurrentChoiceWidget::populateGroupPreferences()
 
     if (edges.isEmpty()) {
         m_groupPrefsSummaryLabel->setText(
-            "No group preferences recorded. Delete one of two same-episode "
-            "files from different groups to record a preference.");
+            "No group preferences recorded. Pick two groups above, or use "
+            "\"Prefer group A/B\" in A vs B, to record one.");
     } else {
         m_groupPrefsSummaryLabel->setText(
-            QString("%1 direct preference(s), %2 ranked group(s)")
+            QString("%1 direct preference(s), %2 ranked group(s). "
+                    "Pick two groups above, or use \"Prefer group A/B\" in A vs B.")
                 .arg(edges.size()).arg(levels.size()));
     }
     LOG(QString("CurrentChoiceWidget: group preferences loaded db='%1' edges=%2 rankedGroups=%3")
@@ -744,6 +799,7 @@ void CurrentChoiceWidget::showCandidateInAvsB(const DeletionCandidate &c, bool i
                        QStringLiteral("__manual__"), m_currentPromptReason, c, nullptr);
     showCardForSide(c.aid, m_sideALayout, m_cardA);
     m_infoALabel->setText(QString("[A] %1\n%2").arg(c.filePath, formatFileDetails(c)));
+    updateGroupPreferenceButtons(c, nullptr);
 
     if (isLocked) {
         m_currentALid = -1;
@@ -769,7 +825,8 @@ void CurrentChoiceWidget::showCandidateInAvsB(const DeletionCandidate &c, bool i
     }
 }
 
-void CurrentChoiceWidget::showCandidatePair(const DeletionCandidate &a, const DeletionCandidate &b)
+void CurrentChoiceWidget::showCandidatePair(const DeletionCandidate &a, const DeletionCandidate &b,
+                                            const QString &promptReason)
 {
     clearCards();
     m_currentALid = a.lid;
@@ -777,21 +834,44 @@ void CurrentChoiceWidget::showCandidatePair(const DeletionCandidate &a, const De
     m_currentA = a;
     m_currentB = b;
     m_currentTarget = QStringLiteral("__manual__");
-    m_currentPromptReason = QStringLiteral("Manual queue selection");
+    m_currentPromptReason = promptReason.isEmpty()
+        ? QStringLiteral("Manual queue selection")
+        : promptReason;
     m_readOnlyMode = false;
     logPresentedChoice("manual-pair", QStringLiteral("__manual__"), m_currentPromptReason, a, &b);
 
-    m_avsbStatusLabel->setText(QString("Queue item \u2014 %1").arg(formatTier(a.tier)));
+    QString status = QString("Queue item \u2014 %1").arg(formatTier(a.tier));
+    if (!m_currentPromptReason.isEmpty()) {
+        status += QString("\n%1").arg(m_currentPromptReason);
+    }
+    m_avsbStatusLabel->setText(status);
     showCardForSide(a.aid, m_sideALayout, m_cardA);
     m_infoALabel->setText(QString("[A] %1\n%2").arg(a.filePath, formatFileDetails(a)));
     showCardForSide(b.aid, m_sideBLayout, m_cardB);
     m_infoBLabel->setText(QString("[B] %1\n%2").arg(b.filePath, formatFileDetails(b)));
+    updateGroupPreferenceButtons(a, &b);
 
     m_deleteAButton->setVisible(true);
     m_deleteAButton->setText("Delete A");
     m_deleteBButton->setVisible(true);
     m_skipButton->setVisible(true);
     m_backToQueueButton->setVisible(true);
+}
+
+void CurrentChoiceWidget::updateGroupPreferenceButtons(const DeletionCandidate &a,
+                                                       const DeletionCandidate *b)
+{
+    const bool eligible = b
+        && a.gid > 0 && b->gid > 0 && a.gid != b->gid;
+    m_preferGroupAButton->setVisible(eligible);
+    m_preferGroupBButton->setVisible(eligible);
+    if (!eligible) return;
+    m_preferGroupAButton->setToolTip(
+        QString("Record group preference: %1 > %2")
+            .arg(groupLabelFor(a), groupLabelFor(*b)));
+    m_preferGroupBButton->setToolTip(
+        QString("Record group preference: %1 > %2")
+            .arg(groupLabelFor(*b), groupLabelFor(a)));
 }
 
 // ---------------------------------------------------------------------------
@@ -993,6 +1073,71 @@ void CurrentChoiceWidget::onResetWeightsClicked()
     refresh();
 }
 
+void CurrentChoiceWidget::recordGroupPreferenceFromChoice(bool preferA)
+{
+    if (m_currentALid <= 0 || m_currentBLid <= 0) return;
+    const DeletionCandidate &higher = preferA ? m_currentA : m_currentB;
+    const DeletionCandidate &lower = preferA ? m_currentB : m_currentA;
+    if (higher.gid <= 0 || lower.gid <= 0 || higher.gid == lower.gid) return;
+
+    GroupPreferenceManager &prefs = m_queue.groupPreferences();
+    const bool alreadyImplied = prefs.isHigher(higher.gid, lower.gid);
+    const bool ok = prefs.recordPreference(higher.gid, lower.gid);
+    LOG(QString("[Choice] group-preference source=avsb preferredGroup=\"%1\" otherGroup=\"%2\" "
+                "preferredGid=%3 otherGid=%4 already=%5 ok=%6")
+        .arg(groupLabelFor(higher), groupLabelFor(lower))
+        .arg(higher.gid).arg(lower.gid)
+        .arg(alreadyImplied ? 1 : 0).arg(ok ? 1 : 0));
+    if (!ok) return;
+
+    m_queue.scheduleRebuild();
+    populateGroupPreferences();
+    m_avsbStatusLabel->setText(
+        QString("Group preference recorded: %1 > %2%3\nQueue will rebuild.")
+            .arg(groupLabelFor(higher), groupLabelFor(lower),
+                 alreadyImplied ? QStringLiteral(" (already recorded)") : QString()));
+}
+
+void CurrentChoiceWidget::onPreferGroupAClicked()
+{
+    recordGroupPreferenceFromChoice(true);
+}
+
+void CurrentChoiceWidget::onPreferGroupBClicked()
+{
+    recordGroupPreferenceFromChoice(false);
+}
+
+void CurrentChoiceWidget::onAddGroupPreferenceClicked()
+{
+    const int higherGid = m_groupPrefHigherCombo->currentData().toInt();
+    const int lowerGid = m_groupPrefLowerCombo->currentData().toInt();
+    if (higherGid <= 0 || lowerGid <= 0 || higherGid == lowerGid) {
+        QMessageBox::information(
+            this, "Add Group Preference",
+            "Pick two different groups: the first is preferred over the second.");
+        return;
+    }
+
+    GroupPreferenceManager &prefs = m_queue.groupPreferences();
+    const bool alreadyImplied = prefs.isHigher(higherGid, lowerGid);
+    const QString higherName = m_groupPrefHigherCombo->currentText();
+    const QString lowerName = m_groupPrefLowerCombo->currentText();
+    const bool ok = prefs.recordPreference(higherGid, lowerGid);
+    LOG(QString("[Choice] group-preference source=panel preferredGroup=\"%1\" otherGroup=\"%2\" "
+                "preferredGid=%3 otherGid=%4 already=%5 ok=%6")
+        .arg(higherName, lowerName)
+        .arg(higherGid).arg(lowerGid)
+        .arg(alreadyImplied ? 1 : 0).arg(ok ? 1 : 0));
+    if (!ok) {
+        QMessageBox::warning(this, "Add Group Preference",
+                             "Could not record that group preference.");
+        return;
+    }
+    m_queue.scheduleRebuild();
+    populateGroupPreferences();
+}
+
 void CurrentChoiceWidget::onRemoveGroupPreferenceClicked()
 {
     GroupPreferenceManager &prefs = m_queue.groupPreferences();
@@ -1078,10 +1223,12 @@ void CurrentChoiceWidget::onQueueItemClicked(QTreeWidgetItem *item, int /*column
             DeletionCandidate replacement = queryFileDetails(c.replacementLid);
             replacement.tier = DeletionTier::PROTECTED;
             replacement.reason = "Better alternative (kept)";
-            showCandidatePair(c, replacement);
+            showCandidatePair(c, replacement,
+                "A is the selected queue item; B is the better local alternative kept.");
         } else if (i + 1 < candidates.size()) {
-            // Tier 3 or no replacement: pair with next candidate
-            showCandidatePair(c, candidates[i + 1]);
+            // Tier 3/4 or no replacement: pair with next candidate
+            showCandidatePair(c, candidates[i + 1],
+                "A is the selected queue item; B is the next candidate in the deletion queue.");
         } else {
             // Last item in queue, no pair available
             showCandidateInAvsB(c, false);
