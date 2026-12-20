@@ -89,6 +89,7 @@ set(USAGI_TEST_CORE_SOURCES
     ../usagi/src/hash/md4.cpp
     ../usagi/src/hash/ed2k.cpp
     ../usagi/src/logger.cpp
+    ../usagi/src/mainlooppping.cpp
     ../usagi/src/mask.cpp
     ../usagi/src/anidbapi.cpp
     ../usagi/src/anidbapi_settings.cpp
@@ -140,6 +141,7 @@ set(USAGI_TEST_CORE_SOURCES
     ../usagi/src/hash/md4.h
     ../usagi/src/hash/ed2k.h
     ../usagi/src/logger.h
+    ../usagi/src/mainlooppping.h
     ../usagi/src/mask.h
     ../usagi/src/anidbapi.h
     ../usagi/src/Qt-AES-master/qaesencryption.h
@@ -2092,6 +2094,36 @@ if(WIN32)
 endif()
 
 add_test(NAME test_deletion_queue_debounce COMMAND test_deletion_queue_debounce -v2)
+
+# Test: Main-loop liveness monitor (MainLoopPing / MainThreadPhaseGuard)
+set(MAINLOOP_PING_TEST_SOURCES
+    test_mainloop_ping.cpp
+)
+
+set(MAINLOOP_PING_TEST_HEADERS
+)
+
+add_executable(test_mainloop_ping ${MAINLOOP_PING_TEST_SOURCES} ${MAINLOOP_PING_TEST_HEADERS})
+skip_automoc_for_usagi_sources(test_mainloop_ping)
+
+target_link_libraries(test_mainloop_ping PRIVATE
+    Qt6::Core
+    Qt6::Test
+    Qt6::Gui
+)
+
+target_include_directories(test_mainloop_ping PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src
+)
+
+# Windows console subsystem
+if(WIN32)
+    target_link_options(test_mainloop_ping PRIVATE
+        "-Wl,--subsystem,console"
+    )
+endif()
+
+add_test(NAME test_mainloop_ping COMMAND test_mainloop_ping -v2)
 
 # ==========================================================
 # LINK TEST EXECUTABLES TO SHARED CORE

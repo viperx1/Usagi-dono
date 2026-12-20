@@ -35,6 +35,7 @@ set(SOURCES
     src/aired.cpp
     src/directorywatcher.cpp
     src/logger.cpp
+    src/mainlooppping.cpp
     src/playbackmanager.cpp
     src/playbuttondelegate.cpp
     src/animecard.cpp
@@ -96,6 +97,7 @@ set(HEADERS
     src/aired.h
     src/directorywatcher.h
     src/logger.h
+    src/mainlooppping.h
     src/playbackmanager.h
     src/playbuttondelegate.h
     src/animecard.h

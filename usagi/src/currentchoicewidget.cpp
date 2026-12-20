@@ -8,6 +8,7 @@
 #include "deletioncandidate.h"
 #include "deletionhistoryentry.h"
 #include "logger.h"
+#include "mainlooppping.h"
 #include <QHeaderView>
 #include <QMessageBox>
 #include <QDateTime>
@@ -46,6 +47,7 @@ CurrentChoiceWidget::CurrentChoiceWidget(DeletionQueue &queue,
 
 void CurrentChoiceWidget::refresh()
 {
+    const MainThreadPhaseGuard phaseGuard("CurrentChoiceWidget::refresh");
     populateWeights();
     populateGroupPreferences();
     populateQueue();

@@ -5,6 +5,7 @@
 #include "hasherthread.h"
 #include "crashlog.h"
 #include "logger.h"
+#include "mainlooppping.h"
 #include "aired.h"
 #include "directorywatchermanager.h"
 #include "autofetchmanager.h"
@@ -1948,6 +1949,7 @@ void Window::startBackgroundLoading()
 // Called when mylist loading finishes (in UI thread)
 void Window::onMylistLoadingFinished(const QList<int> &aids)
 {
+	const MainThreadPhaseGuard phaseGuard("Window::onMylistLoadingFinished");
     LOG(QString("Background loading: Mylist query complete with %1 anime, using virtual scrolling...").arg(aids.size()));
     
     // Store the mylist anime IDs for fast filtering later
@@ -2057,6 +2059,7 @@ void Window::onAnimeTitlesLoadingFinished(const QStringList &titles, const QMap<
 // Called when unbound files loading finishes (in UI thread)
 void Window::onUnboundFilesLoadingFinished(const QList<LocalFileInfo> &files)
 {
+	const MainThreadPhaseGuard phaseGuard("Window::onUnboundFilesLoadingFinished");
     LOG(QString("Background loading: Unbound files loaded, adding %1 files to UI...").arg(files.size()));
     
     if (files.isEmpty()) {
@@ -2652,6 +2655,7 @@ void Window::apitesterProcess()
 
 void Window::getNotifyMylistAdd(QString tag, int code)
 {
+	const MainThreadPhaseGuard phaseGuard("Window::getNotifyMylistAdd");
     LOG(QString("[Window] getNotifyMylistAdd() tag=%1 code=%2 pendingDeletions=%3")
         .arg(tag).arg(code).arg(m_pendingDeletions.size()));
     
@@ -3120,6 +3124,7 @@ void Window::loadMylistFromDatabase()
 
 int Window::parseMylistExport(const QString &tarGzPath)
 {
+	const MainThreadPhaseGuard phaseGuard("Window::parseMylistExport");
 	// Parse xml-plain-cs format mylist export (tar.gz containing XML file with proper lid values)
 	int count = 0;
 	QSqlDatabase db = QSqlDatabase::database();
@@ -3454,6 +3459,7 @@ void Window::requestMylistExportManually()
 
 void Window::onWatcherNewFilesDetected(const QStringList &filePaths)
 {
+	const MainThreadPhaseGuard phaseGuard("Window::onWatcherNewFilesDetected");
 	LOG(QString("Window::onWatcherNewFilesDetected() called with %1 file(s)").arg(filePaths.size()));
 	
 	if (filePaths.isEmpty()) {
@@ -3612,6 +3618,7 @@ void Window::onWatcherNewFilesDetected(const QStringList &filePaths)
 
 void Window::onWatcherFilesDeleted(const QStringList &filePaths)
 {
+	const MainThreadPhaseGuard phaseGuard("Window::onWatcherFilesDeleted");
 	LOG(QString("[ExternalDeletion] onWatcherFilesDeleted() called with %1 file(s)").arg(filePaths.size()));
 	
 	if (filePaths.isEmpty()) {
@@ -4296,6 +4303,7 @@ void Window::toggleSortOrder()
 // Load mylist data as cards using virtual scrolling
 void Window::loadMylistAsCards()
 {
+	const MainThreadPhaseGuard phaseGuard("Window::loadMylistAsCards");
 	LOG(QString("[Window] loadMylistAsCards - loading mylist directly"));
 	
 	// Set the layout for the card manager
@@ -4687,6 +4695,7 @@ void Window::buildChainsWithLogging()
 // Apply filters to mylist cards
 void Window::applyMylistFilters()
 {
+	const MainThreadPhaseGuard phaseGuard("Window::applyMylistFilters");
 	// Prevent concurrent filter operations to avoid race conditions
 	QMutexLocker locker(&filterOperationsMutex);
 	

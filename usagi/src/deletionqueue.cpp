@@ -1,4 +1,5 @@
 #include "deletionqueue.h"
+#include "mainlooppping.h"
 #include "hybriddeletionclassifier.h"
 #include "deletionlockmanager.h"
 #include "factorweightlearner.h"
@@ -37,6 +38,7 @@ void DeletionQueue::rebuild()
         .arg((quintptr)QThread::currentThreadId()));
 
     m_candidates.clear();
+    const MainThreadPhaseGuard phaseGuard("DeletionQueue::rebuild");
     m_lockedFiles.clear();
 
     QSqlDatabase db = QSqlDatabase::database();
