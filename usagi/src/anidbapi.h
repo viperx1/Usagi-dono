@@ -385,6 +385,9 @@ public:
 	void batchUpdateLocalFileHashes(const QList<QPair<QString, QString>>& pathHashPairs, int status);
 	void batchUpdateLocalFileHashesWithSizes(const QList<QPair<QString, QString>>& pathHashPairs,
 	                                         const QHash<QString, qint64>& fileSizes, int status);
+	bool beginTransaction();
+	bool commitTransaction();
+	void rollbackTransaction();
 	QString getLocalFileHash(QString localPath);
 	
 	/**

@@ -174,8 +174,9 @@ private:
     QMutex m_fileRequestMutex;
     
     // Deferred processing
-    static const int HASHED_FILES_BATCH_SIZE = 25;
-    static const int HASHED_FILES_TIMER_INTERVAL = 10;
+    static const int HASHED_FILES_BATCH_SIZE = 5;
+    static const int HASHED_FILES_TIMER_INTERVAL = 25;
+    static const int HASHED_FILES_TIME_BUDGET_MS = 60;
     QList<HashingTask> m_pendingHashedFilesQueue;
     QTimer *m_hashedFilesProcessingTimer;
     QColor m_hashedFileColor;

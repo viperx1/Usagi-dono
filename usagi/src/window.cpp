@@ -1967,43 +1967,268 @@ void Window::onMylistLoadingFinished(const QList<int> &aids)
     // Set the virtual layout for virtual scrolling (this sets the item factory)
     cardManager->setVirtualLayout(mylistVirtualLayout);
     
-    // Comprehensive preload of ALL data needed for card creation
-    // This eliminates ALL SQL queries from createCard()
+    // Comprehensive preload of ALL data needed for card creation.
+    // Chunked across event-loop turns so startup never blocks the main loop for long.
     if (!aids.isEmpty()) {
         LOG(QString("[Virtual Scrolling] Preloading comprehensive card data for %1 anime...").arg(aids.size()));
-        cardManager->preloadCardCreationData(aids);
-        LOG("[Virtual Scrolling] Comprehensive card data preload complete");
+        preloadCardCreationDataChunked(aids, 200, [this]() {
+            continueMylistLoadingAfterPreload();
+        });
+        return;
     }
     
+    continueMylistLoadingAfterPreload();
+}
+
+void Window::preloadCardCreationDataChunked(const QList<int>& aids, int chunkSize,
+                                            std::function<void()> onDone)
+{
+    m_pendingPreloadAids = aids;
+    m_pendingPreloadIndex = 0;
+    m_pendingPreloadChunkSize = qMax(1, chunkSize);
+    m_preloadDoneCallback = std::move(onDone);
+    QTimer::singleShot(0, this, &Window::processNextPreloadChunk);
+}
+
+void Window::processNextPreloadChunk()
+{
+    if (!cardManager || m_pendingPreloadIndex >= m_pendingPreloadAids.size()) {
+        std::function<void()> cb = std::move(m_preloadDoneCallback);
+        m_preloadDoneCallback = nullptr;
+        m_pendingPreloadAids.clear();
+        m_pendingPreloadIndex = 0;
+        if (cb) {
+            cb();
+        }
+        return;
+    }
+
+    const int end = qMin(m_pendingPreloadIndex + m_pendingPreloadChunkSize,
+                         static_cast<int>(m_pendingPreloadAids.size()));
+    const QList<int> chunk = m_pendingPreloadAids.mid(m_pendingPreloadIndex, end - m_pendingPreloadIndex);
+    m_pendingPreloadIndex = end;
+
+    {
+        const MainThreadPhaseGuard phaseGuard("Window::preloadCardCreationDataChunk");
+        cardManager->preloadCardCreationData(chunk);
+    }
+
+    if (m_pendingPreloadIndex < m_pendingPreloadAids.size()) {
+        QTimer::singleShot(0, this, &Window::processNextPreloadChunk);
+    } else {
+        std::function<void()> cb = std::move(m_preloadDoneCallback);
+        m_preloadDoneCallback = nullptr;
+        m_pendingPreloadAids.clear();
+        m_pendingPreloadIndex = 0;
+        if (cb) {
+            cb();
+        }
+    }
+}
+
+void Window::continueMylistLoadingAfterPreload()
+{
+    const MainThreadPhaseGuard phaseGuard("Window::continueMylistLoadingAfterPreload");
+    LOG("[Virtual Scrolling] Comprehensive card data preload complete");
+
     // Build chains from all cached data BEFORE applying any filters
     buildChainsWithLogging();
-    
+
     // Get all cards for backward compatibility (will be empty initially with virtual scrolling)
     animeCards = cardManager->getAllCards();
-    
-    // Reload alternative titles for filtering
-    loadAnimeAlternativeTitlesForFiltering();
-    
+
+    const bool inMyListOnly = filterSidebar ? filterSidebar->getInMyListOnly() : true;
+    if (!inMyListOnly && !allAnimeTitlesLoaded) {
+        // User is showing all anime: preload all anime data in chunks before filtering.
+        LOG("[Window] First time showing all anime - loading all anime titles from database...");
+        QSqlDatabase db = QSqlDatabase::database();
+        if (!db.isOpen()) {
+            LOG("[Window] Database not open");
+        } else {
+            QString query = "SELECT DISTINCT at.aid FROM anime_titles at "
+                            "WHERE at.type = 1 AND at.language = 'x-jat' "
+                            "ORDER BY at.aid";
+            QSqlQuery q(db);
+            if (!q.exec(query)) {
+                LOG(QString("[Window] Error loading anime_titles: %1").arg(q.lastError().text()));
+            } else {
+                QList<int> allAids;
+                while (q.next()) {
+                    allAids.append(q.value(0).toInt());
+                }
+                LOG(QString("[Window] Found %1 anime titles, preloading data...").arg(allAids.size()));
+                allAnimeIdsList = allAids;
+                allAnimeTitlesLoaded = true;
+                lastInMyListState = inMyListOnly;
+                if (!allAids.isEmpty()) {
+                    mylistStatusLabel->setText(QString("MyList Status: Preloading data for %1 anime...").arg(allAids.size()));
+                    preloadCardCreationDataChunked(allAids, 2000, [this]() {
+                        continueMylistLoadingAfterAllAnimePreload();
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
+    // Load alternative titles for filtering (chunked)
+    loadAnimeAlternativeTitlesForFilteringChunked([this]() {
+        continueMylistLoadingAfterAltTitles();
+    });
+}
+
+void Window::continueMylistLoadingAfterAllAnimePreload()
+{
+    const MainThreadPhaseGuard phaseGuard("Window::continueMylistLoadingAfterAllAnimePreload");
+    LOG("[Window] Card data preload complete");
+    buildChainsWithLogging();
+    animeCards = cardManager->getAllCards();
+    lastInMyListState = filterSidebar ? filterSidebar->getInMyListOnly() : lastInMyListState;
+    LOG(QString("[Window] All anime titles loaded: %1 anime").arg(allAnimeIdsList.size()));
+
+    loadAnimeAlternativeTitlesForFilteringChunked([this]() {
+        continueMylistLoadingAfterAltTitles();
+    });
+}
+
+void Window::loadAnimeAlternativeTitlesForFilteringChunked(std::function<void()> onDone)
+{
+    animeAlternativeTitlesCache.clear();
+    m_altTitlesDoneCallback = std::move(onDone);
+    m_pendingAltTitleAids.clear();
+    m_pendingAltTitleIndex = 0;
+
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isOpen()) {
+        LOG("[Window] Database not open for loading alternative titles");
+        std::function<void()> cb = std::move(m_altTitlesDoneCallback);
+        m_altTitlesDoneCallback = nullptr;
+        if (cb) cb();
+        return;
+    }
+
+    const bool inMyListOnly = filterSidebar ? filterSidebar->getInMyListOnly() : false;
+    const QString aidQuery = inMyListOnly
+        ? "SELECT DISTINCT at.aid FROM anime_titles at "
+          "WHERE at.aid IN (SELECT DISTINCT aid FROM mylist) ORDER BY at.aid"
+        : "SELECT DISTINCT at.aid FROM anime_titles at ORDER BY at.aid";
+
+    QSqlQuery q(db);
+    if (!q.exec(aidQuery)) {
+        LOG("[Window] Error loading alternative title aids: " + q.lastError().text());
+        std::function<void()> cb = std::move(m_altTitlesDoneCallback);
+        m_altTitlesDoneCallback = nullptr;
+        if (cb) cb();
+        return;
+    }
+    while (q.next()) {
+        m_pendingAltTitleAids.append(q.value(0).toInt());
+    }
+
+    QTimer::singleShot(0, this, &Window::processNextAlternativeTitlesChunk);
+}
+
+void Window::processNextAlternativeTitlesChunk()
+{
+    if (m_pendingAltTitleIndex >= m_pendingAltTitleAids.size()) {
+        LOG(QString("[Window] Loaded alternative titles for %1 anime").arg(animeAlternativeTitlesCache.size()));
+        m_pendingAltTitleAids.clear();
+        m_pendingAltTitleIndex = 0;
+        std::function<void()> cb = std::move(m_altTitlesDoneCallback);
+        m_altTitlesDoneCallback = nullptr;
+        if (cb) cb();
+        return;
+    }
+
+    const int end = qMin(m_pendingAltTitleIndex + 500,
+                         static_cast<int>(m_pendingAltTitleAids.size()));
+    QStringList aidStrings;
+    aidStrings.reserve(end - m_pendingAltTitleIndex);
+    for (int i = m_pendingAltTitleIndex; i < end; ++i) {
+        aidStrings.append(QString::number(m_pendingAltTitleAids[i]));
+    }
+    m_pendingAltTitleIndex = end;
+
+    {
+        const MainThreadPhaseGuard phaseGuard("Window::loadAnimeAlternativeTitlesForFilteringChunk");
+        QSqlDatabase db = QSqlDatabase::database();
+        if (db.isOpen()) {
+            QString query = QString("SELECT DISTINCT at.aid, at.title, a.nameromaji, a.nameenglish, "
+                                    "a.nameother, a.nameshort, a.synonyms "
+                                    "FROM anime_titles at "
+                                    "LEFT JOIN anime a ON at.aid = a.aid "
+                                    "WHERE at.aid IN (%1) ORDER BY at.aid").arg(aidStrings.join(","));
+            QSqlQuery q(db);
+            if (!q.exec(query)) {
+                LOG("[Window] Error loading alternative titles: " + q.lastError().text());
+            } else {
+                int currentAid = -1;
+                QStringList currentTitles;
+                while (q.next()) {
+                    const int aid = q.value(0).toInt();
+                    const QString title = q.value(1).toString();
+                    const QString romaji = q.value(2).toString();
+                    const QString english = q.value(3).toString();
+                    const QString other = q.value(4).toString();
+                    const QString shortNames = q.value(5).toString();
+                    const QString synonyms = q.value(6).toString();
+
+                    if (aid != currentAid) {
+                        if (currentAid != -1) {
+                            animeAlternativeTitlesCache.addAnime(currentAid, currentTitles);
+                        }
+                        currentAid = aid;
+                        currentTitles.clear();
+                        addAnimeTitlesToList(currentTitles, romaji, english, other, shortNames, synonyms);
+                    }
+                    if (!title.isEmpty() && !currentTitles.contains(title, Qt::CaseInsensitive)) {
+                        currentTitles.append(title);
+                    }
+                }
+                if (currentAid != -1) {
+                    animeAlternativeTitlesCache.addAnime(currentAid, currentTitles);
+                }
+            }
+        }
+    }
+
+    if (m_pendingAltTitleIndex < m_pendingAltTitleAids.size()) {
+        QTimer::singleShot(0, this, &Window::processNextAlternativeTitlesChunk);
+    } else {
+        LOG(QString("[Window] Loaded alternative titles for %1 anime").arg(animeAlternativeTitlesCache.size()));
+        m_pendingAltTitleAids.clear();
+        m_pendingAltTitleIndex = 0;
+        std::function<void()> cb = std::move(m_altTitlesDoneCallback);
+        m_altTitlesDoneCallback = nullptr;
+        if (cb) cb();
+    }
+}
+
+void Window::continueMylistLoadingAfterAltTitles()
+{
+    const MainThreadPhaseGuard phaseGuard("Window::continueMylistLoadingAfterAltTitles");
+
     // Restore filter settings first
     restoreMylistSorting();
-    
+
     // Apply current filters, then sorting
     // (sorting must happen after filtering to preserve sort order on filtered results)
     applyMylistFilters();
-    
+
     // Apply sorting after filtering
     LOG("[Window] Calling sortMylistCards()");
     sortMylistCards(filterSidebar->getSortIndex());
     LOG("[Window] sortMylistCards() returned");
-    
-    mylistStatusLabel->setText(QString("MyList Status: %1 anime (virtual scrolling)").arg(aids.size()));
-    LOG(QString("[Virtual Scrolling] Ready to display %1 anime").arg(aids.size()));
-    
+
+    const int displayCount = mylistAnimeIdSet.size();
+    mylistStatusLabel->setText(QString("MyList Status: %1 anime (virtual scrolling)").arg(displayCount));
+    LOG(QString("[Virtual Scrolling] Ready to display %1 anime").arg(displayCount));
+
     // Mark initial loading as complete so new anime can be detected
     LOG("[Window] Setting initial load complete");
     cardManager->setInitialLoadComplete();
     LOG("[Window] Initial load complete set");
-    
+
     // Perform initial scan for file marking after mylist is loaded
     if (watchSessionManager) {
         LOG("[Window] Mylist loaded, triggering initial file marking scan");
@@ -2024,7 +2249,7 @@ void Window::onMylistLoadingFinished(const QList<int> &aids)
         LOG("[Window] Mylist loaded, scheduling deletion queue rebuild");
         deletionQueue->scheduleRebuild();
     }
-    
+
     // Start the directory watcher only after the initial UI load is done so that
     // loading processed-file state and scanning the watched directory cannot delay
     // the window becoming usable.
@@ -2066,19 +2291,53 @@ void Window::onUnboundFilesLoadingFinished(const QList<LocalFileInfo> &files)
         LOG("No unbound files found");
         return;
     }
-    
-    // Disable updates during bulk insertion for performance
-    unknownFilesManager->setUpdatesEnabled(false);
-    
-    // Add each unbound file to the unknown files widget
-    for (const LocalFileInfo& fileInfo : std::as_const(files)) {
-        unknownFilesManager->insertFile(fileInfo.filename(), fileInfo.filepath(), fileInfo.hash(), fileInfo.size());
+
+    m_pendingUnboundUiFiles = files;
+    m_pendingUnboundUiIndex = 0;
+    m_pendingUnboundUiLoaded = 0;
+    if (!m_unboundUiChunkActive) {
+        m_unboundUiChunkActive = true;
+        QTimer::singleShot(0, this, &Window::processPendingUnboundFilesChunk);
     }
-    
-    // Re-enable updates after bulk insertion
-    unknownFilesManager->setUpdatesEnabled(true);
-    
-    LOG(QString("Successfully added %1 unbound files to UI").arg(files.size()));
+}
+
+void Window::processPendingUnboundFilesChunk()
+{
+    if (!unknownFilesManager || m_pendingUnboundUiIndex >= m_pendingUnboundUiFiles.size()) {
+        if (!m_pendingUnboundUiFiles.isEmpty()) {
+            LOG(QString("Successfully added %1 unbound files to UI").arg(m_pendingUnboundUiLoaded));
+        }
+        m_pendingUnboundUiFiles.clear();
+        m_pendingUnboundUiIndex = 0;
+        m_pendingUnboundUiLoaded = 0;
+        m_unboundUiChunkActive = false;
+        return;
+    }
+
+    const int end = qMin(m_pendingUnboundUiIndex + 150,
+                         static_cast<int>(m_pendingUnboundUiFiles.size()));
+    {
+        const MainThreadPhaseGuard phaseGuard("Window::onUnboundFilesLoadingFinished chunk");
+        unknownFilesManager->setUpdatesEnabled(false);
+        for (int i = m_pendingUnboundUiIndex; i < end; ++i) {
+            const LocalFileInfo& fileInfo = m_pendingUnboundUiFiles[i];
+            unknownFilesManager->insertFile(fileInfo.filename(), fileInfo.filepath(),
+                                            fileInfo.hash(), fileInfo.size());
+            m_pendingUnboundUiLoaded++;
+        }
+        unknownFilesManager->setUpdatesEnabled(true);
+    }
+    m_pendingUnboundUiIndex = end;
+
+    if (m_pendingUnboundUiIndex < m_pendingUnboundUiFiles.size()) {
+        QTimer::singleShot(0, this, &Window::processPendingUnboundFilesChunk);
+    } else {
+        LOG(QString("Successfully added %1 unbound files to UI").arg(m_pendingUnboundUiLoaded));
+        m_pendingUnboundUiFiles.clear();
+        m_pendingUnboundUiIndex = 0;
+        m_pendingUnboundUiLoaded = 0;
+        m_unboundUiChunkActive = false;
+    }
 }
 
 void Window::saveMylistSorting()
@@ -2141,6 +2400,7 @@ void Window::saveMylistSorting()
 
 void Window::restoreMylistSorting()
 {
+    const MainThreadPhaseGuard phaseGuard("Window::restoreMylistSorting");
     // Load all filter sidebar settings (except search text)
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isOpen()) {
@@ -3858,6 +4118,7 @@ void Window::startPlaybackForFile(int lid)
 // Sort cards based on selected criterion
 void Window::sortMylistCards(int sortIndex)
 {
+	const MainThreadPhaseGuard phaseGuard("Window::sortMylistCards");
 	// Prevent concurrent sort operations to avoid race conditions
 	QMutexLocker locker(&filterOperationsMutex);
 	
@@ -3980,289 +4241,142 @@ void Window::sortMylistCards(int sortIndex)
 	}
 	
 	// Regular sorting (no series chain grouping)
-	// Sort based on criterion
-	// Use cached data when card widgets don't exist (virtual scrolling)
-	switch (sortIndex) {
-		case 0: // Anime Title
-			std::sort(animeIds.begin(), animeIds.end(), [&cardsMap, &getCachedData, sortAscending](int aidA, int aidB) {
-				AnimeCard* a = cardsMap.value(aidA);
-				AnimeCard* b = cardsMap.value(aidB);
-				
-				// Get data from cards or cache
-				bool hiddenA = a ? a->isHidden() : getCachedData(aidA).isHidden();
-				bool hiddenB = b ? b->isHidden() : getCachedData(aidB).isHidden();
-				QString titleA = a ? a->getAnimeTitle() : getCachedData(aidA).animeName();
-				QString titleB = b ? b->getAnimeTitle() : getCachedData(aidB).animeName();
-				
-				// Hidden cards always go to the bottom
-				if (hiddenA != hiddenB) {
-					return hiddenB;  // non-hidden comes before hidden
-				}
-				
-				if (sortAscending) {
-					return titleA < titleB;
-				} else {
-					return titleA > titleB;
-				}
-			});
-			break;
-		case 1: // Type
-			std::sort(animeIds.begin(), animeIds.end(), [&cardsMap, &getCachedData, sortAscending](int aidA, int aidB) {
-				AnimeCard* a = cardsMap.value(aidA);
-				AnimeCard* b = cardsMap.value(aidB);
-				
-				// Get data from cards or cache
-				bool hiddenA = a ? a->isHidden() : getCachedData(aidA).isHidden();
-				bool hiddenB = b ? b->isHidden() : getCachedData(aidB).isHidden();
-				QString titleA = a ? a->getAnimeTitle() : getCachedData(aidA).animeName();
-				QString titleB = b ? b->getAnimeTitle() : getCachedData(aidB).animeName();
-				QString typeA = a ? a->getAnimeType() : getCachedData(aidA).typeName();
-				QString typeB = b ? b->getAnimeType() : getCachedData(aidB).typeName();
-				
-				// Hidden cards always go to the bottom
-				if (hiddenA != hiddenB) {
-					return hiddenB;  // non-hidden comes before hidden
-				}
-				
-				if (typeA == typeB) {
-					return titleA < titleB;
-				}
-				if (sortAscending) {
-					return typeA < typeB;
-				} else {
-					return typeA > typeB;
-				}
-			});
-			break;
-		case 2: // Aired Date
-			std::sort(animeIds.begin(), animeIds.end(), [&cardsMap, &getCachedData, sortAscending](int aidA, int aidB) {
-				AnimeCard* a = cardsMap.value(aidA);
-				AnimeCard* b = cardsMap.value(aidB);
-				
-				// Get data from cards or cache
-				bool hiddenA = a ? a->isHidden() : getCachedData(aidA).isHidden();
-				bool hiddenB = b ? b->isHidden() : getCachedData(aidB).isHidden();
-				QString titleA = a ? a->getAnimeTitle() : getCachedData(aidA).animeName();
-				QString titleB = b ? b->getAnimeTitle() : getCachedData(aidB).animeName();
-				
-				// Hidden cards always go to the bottom
-				if (hiddenA != hiddenB) {
-					return hiddenB;  // non-hidden comes before hidden
-				}
-				
-				// Get aired dates
-				aired airedA, airedB;
-				if (a) {
-					airedA = a->getAired();
-				} else {
-					MyListCardManager::CachedAnimeData cachedA = getCachedData(aidA);
-					airedA = aired(cachedA.startDate(), cachedA.endDate());
-				}
-				if (b) {
-					airedB = b->getAired();
-				} else {
-					MyListCardManager::CachedAnimeData cachedB = getCachedData(aidB);
-					airedB = aired(cachedB.startDate(), cachedB.endDate());
-				}
-				
-				// Handle invalid dates (put at end)
-				if (!airedA.isValid() && !airedB.isValid()) {
-					return titleA < titleB;
-				}
-				if (!airedA.isValid()) {
-					return false;  // a goes after b
-				}
-				if (!airedB.isValid()) {
-					return true;   // a goes before b
-				}
-				
-				// Use aired class comparison operators
-				if (airedA == airedB) {
-					return titleA < titleB;
-				}
-				if (sortAscending) {
-					return airedA < airedB;
-				} else {
-					return airedA > airedB;
-				}
-			});
-			break;
-		case 3: // Episodes (Count)
-			std::sort(animeIds.begin(), animeIds.end(), [&cardsMap, &getCachedData, sortAscending](int aidA, int aidB) {
-				AnimeCard* a = cardsMap.value(aidA);
-				AnimeCard* b = cardsMap.value(aidB);
-				
-				// Get data from cards or cache
-				bool hiddenA = a ? a->isHidden() : getCachedData(aidA).isHidden();
-				bool hiddenB = b ? b->isHidden() : getCachedData(aidB).isHidden();
-				QString titleA = a ? a->getAnimeTitle() : getCachedData(aidA).animeName();
-				QString titleB = b ? b->getAnimeTitle() : getCachedData(aidB).animeName();
-				
-				// Hidden cards always go to the bottom
-				if (hiddenA != hiddenB) {
-					return hiddenB;  // non-hidden comes before hidden
-				}
-				
-				int episodesA, episodesB;
-				if (a) {
-					episodesA = a->getNormalEpisodes() + a->getOtherEpisodes();
-				} else {
-					MyListCardManager::CachedAnimeData cachedA = getCachedData(aidA);
-					episodesA = cachedA.stats().normalEpisodes() + cachedA.stats().otherEpisodes();
-				}
-				if (b) {
-					episodesB = b->getNormalEpisodes() + b->getOtherEpisodes();
-				} else {
-					MyListCardManager::CachedAnimeData cachedB = getCachedData(aidB);
-					episodesB = cachedB.stats().normalEpisodes() + cachedB.stats().otherEpisodes();
-				}
-				
-				if (episodesA == episodesB) {
-					return titleA < titleB;
-				}
-				if (sortAscending) {
-					return episodesA < episodesB;
-				} else {
-					return episodesA > episodesB;
-				}
-			});
-			break;
-		case 4: // Completion %
-			std::sort(animeIds.begin(), animeIds.end(), [&cardsMap, &getCachedData, sortAscending](int aidA, int aidB) {
-				AnimeCard* a = cardsMap.value(aidA);
-				AnimeCard* b = cardsMap.value(aidB);
-				
-				// Get data from cards or cache
-				bool hiddenA = a ? a->isHidden() : getCachedData(aidA).isHidden();
-				bool hiddenB = b ? b->isHidden() : getCachedData(aidB).isHidden();
-				QString titleA = a ? a->getAnimeTitle() : getCachedData(aidA).animeName();
-				QString titleB = b ? b->getAnimeTitle() : getCachedData(aidB).animeName();
-				
-				// Hidden cards always go to the bottom
-				if (hiddenA != hiddenB) {
-					return hiddenB;  // non-hidden comes before hidden
-				}
-				
-				int totalEpisodesA, totalEpisodesB, viewedA, viewedB;
-				if (a) {
-					totalEpisodesA = a->getNormalEpisodes() + a->getOtherEpisodes();
-					viewedA = a->getNormalViewed() + a->getOtherViewed();
-				} else {
-					MyListCardManager::CachedAnimeData cachedA = getCachedData(aidA);
-					totalEpisodesA = cachedA.stats().normalEpisodes() + cachedA.stats().otherEpisodes();
-					viewedA = cachedA.stats().normalViewed() + cachedA.stats().otherViewed();
-				}
-				if (b) {
-					totalEpisodesB = b->getNormalEpisodes() + b->getOtherEpisodes();
-					viewedB = b->getNormalViewed() + b->getOtherViewed();
-				} else {
-					MyListCardManager::CachedAnimeData cachedB = getCachedData(aidB);
-					totalEpisodesB = cachedB.stats().normalEpisodes() + cachedB.stats().otherEpisodes();
-					viewedB = cachedB.stats().normalViewed() + cachedB.stats().otherViewed();
-				}
-				
-				double completionA = (totalEpisodesA > 0) ? static_cast<double>(viewedA) / totalEpisodesA : 0.0;
-				double completionB = (totalEpisodesB > 0) ? static_cast<double>(viewedB) / totalEpisodesB : 0.0;
-				if (completionA == completionB) {
-					return titleA < titleB;
-				}
-				if (sortAscending) {
-					return completionA < completionB;
-				} else {
-					return completionA > completionB;
-				}
-			});
-			break;
-		case 5: // Last Played
-			std::sort(animeIds.begin(), animeIds.end(), [&cardsMap, &getCachedData, sortAscending](int aidA, int aidB) {
-				AnimeCard* a = cardsMap.value(aidA);
-				AnimeCard* b = cardsMap.value(aidB);
-				
-				// Get data from cards or cache
-				bool hiddenA = a ? a->isHidden() : getCachedData(aidA).isHidden();
-				bool hiddenB = b ? b->isHidden() : getCachedData(aidB).isHidden();
-				QString titleA = a ? a->getAnimeTitle() : getCachedData(aidA).animeName();
-				QString titleB = b ? b->getAnimeTitle() : getCachedData(aidB).animeName();
-				
-				// Hidden cards always go to the bottom
-				if (hiddenA != hiddenB) {
-					return hiddenB;  // non-hidden comes before hidden
-				}
-				
-				qint64 lastPlayedA = a ? a->getLastPlayed() : getCachedData(aidA).lastPlayed();
-				qint64 lastPlayedB = b ? b->getLastPlayed() : getCachedData(aidB).lastPlayed();
-				
-				// Never played items (0) go to the end regardless of sort order
-				if (lastPlayedA == 0 && lastPlayedB == 0) {
-					return titleA < titleB;
-				}
-				if (lastPlayedA == 0) {
-					return false;  // a goes after b
-				}
-				if (lastPlayedB == 0) {
-					return true;   // a goes before b
-				}
-				
-				if (sortAscending) {
-					return lastPlayedA < lastPlayedB;
-				} else {
-					return lastPlayedA > lastPlayedB;
-				}
-			});
-			break;
-		case 6: // Recent Episode Air Date
-			{
-				// Get current timestamp once to avoid repeated system calls during sorting
-				const qint64 currentTimestamp = QDateTime::currentSecsSinceEpoch();
-				
-				std::sort(animeIds.begin(), animeIds.end(), [&cardsMap, &getCachedData, sortAscending, currentTimestamp](int aidA, int aidB) {
-					// Get data from cache (cards don't directly expose air date)
-					const MyListCardManager::CachedAnimeData cachedA = getCachedData(aidA);
-					const MyListCardManager::CachedAnimeData cachedB = getCachedData(aidB);
-					
-					const bool hiddenA = cachedA.isHidden();
-					const bool hiddenB = cachedB.isHidden();
-					
-					// Hidden cards always go to the bottom
-					if (hiddenA != hiddenB) {
-						return hiddenB;  // non-hidden comes before hidden
-					}
-					
-					const qint64 airDateA = cachedA.recentEpisodeAirDate();
-					const qint64 airDateB = cachedB.recentEpisodeAirDate();
-					
-					// Check if anime haven't aired yet (air date is in the future)
-					bool notYetAiredA = (airDateA > 0 && airDateA > currentTimestamp);
-					bool notYetAiredB = (airDateB > 0 && airDateB > currentTimestamp);
-					
-					// Not-yet-aired anime go to the end regardless of sort order
-					if (notYetAiredA != notYetAiredB) {
-						return notYetAiredB;  // aired comes before not-yet-aired
-					}
-					
-					// Episodes with no air date (0) go to the end regardless of sort order
-					if (airDateA == 0 && airDateB == 0) {
-						const QString titleA = cachedA.animeName();
-						const QString titleB = cachedB.animeName();
-						return titleA < titleB;
-					}
-					if (airDateA == 0) {
-						return false;  // a goes after b
-					}
-					if (airDateB == 0) {
-						return true;   // a goes before b
-					}
-					
-					if (sortAscending) {
-						return airDateA < airDateB;
-					} else {
-						return airDateA > airDateB;
-					}
-				});
+	// Precompute sort keys once per anime so the comparator never copies cache
+	// data or re-queries the card manager (previously ~2.5 s for 14k anime).
+	struct SortEntry {
+		int aid = 0;
+		bool hidden = false;
+		bool cachedHidden = false;
+		QString title;
+		QString cachedTitle;
+		QString type;
+		aired airedDate;
+		int totalEpisodes = 0;
+		double completion = 0.0;
+		qint64 lastPlayed = 0;
+		qint64 recentAirDate = 0;
+	};
+
+	QVector<SortEntry> entries;
+	entries.reserve(animeIds.size());
+	for (int aid : animeIds) {
+		AnimeCard* card = cardsMap.value(aid);
+		const MyListCardManager::CachedAnimeData cached = getCachedData(aid);
+
+		SortEntry e;
+		e.aid = aid;
+		e.cachedHidden = cached.isHidden();
+		e.hidden = card ? card->isHidden() : cached.isHidden();
+		e.title = card ? card->getAnimeTitle() : cached.animeName();
+		e.cachedTitle = cached.animeName();
+		e.type = card ? card->getAnimeType() : cached.typeName();
+		if (sortIndex == 2) {
+			if (card) {
+				e.airedDate = card->getAired();
+			} else {
+				e.airedDate = aired(cached.startDate(), cached.endDate());
 			}
-			break;
+		}
+
+		int totalEpisodes = 0;
+		int viewedEpisodes = 0;
+		if (card) {
+			totalEpisodes = card->getNormalEpisodes() + card->getOtherEpisodes();
+			viewedEpisodes = card->getNormalViewed() + card->getOtherViewed();
+		} else {
+			totalEpisodes = cached.stats().normalEpisodes() + cached.stats().otherEpisodes();
+			viewedEpisodes = cached.stats().normalViewed() + cached.stats().otherViewed();
+		}
+		e.totalEpisodes = totalEpisodes;
+		e.completion = (totalEpisodes > 0) ? static_cast<double>(viewedEpisodes) / totalEpisodes : 0.0;
+		e.lastPlayed = card ? card->getLastPlayed() : cached.lastPlayed();
+		e.recentAirDate = cached.recentEpisodeAirDate();
+		entries.append(e);
 	}
-	
+
+	const qint64 currentTimestamp = QDateTime::currentSecsSinceEpoch();
+	std::sort(entries.begin(), entries.end(),
+		[sortIndex, sortAscending, currentTimestamp](const SortEntry& a, const SortEntry& b) {
+			const bool hiddenA = (sortIndex == 6) ? a.cachedHidden : a.hidden;
+			const bool hiddenB = (sortIndex == 6) ? b.cachedHidden : b.hidden;
+
+			// Hidden cards always go to the bottom
+			if (hiddenA != hiddenB) {
+				return hiddenB;  // non-hidden comes before hidden
+			}
+
+			switch (sortIndex) {
+			case 0: // Anime Title
+				return sortAscending ? (a.title < b.title) : (a.title > b.title);
+			case 1: // Type
+				if (a.type == b.type) {
+					return a.title < b.title;
+				}
+				return sortAscending ? (a.type < b.type) : (a.type > b.type);
+			case 2: { // Aired Date
+				if (!a.airedDate.isValid() && !b.airedDate.isValid()) {
+					return a.title < b.title;
+				}
+				if (!a.airedDate.isValid()) {
+					return false;  // a goes after b
+				}
+				if (!b.airedDate.isValid()) {
+					return true;   // a goes before b
+				}
+				if (a.airedDate == b.airedDate) {
+					return a.title < b.title;
+				}
+				return sortAscending ? (a.airedDate < b.airedDate) : (a.airedDate > b.airedDate);
+			}
+			case 3: // Episodes (Count)
+				if (a.totalEpisodes == b.totalEpisodes) {
+					return a.title < b.title;
+				}
+				return sortAscending ? (a.totalEpisodes < b.totalEpisodes) : (a.totalEpisodes > b.totalEpisodes);
+			case 4: // Completion %
+				if (a.completion == b.completion) {
+					return a.title < b.title;
+				}
+				return sortAscending ? (a.completion < b.completion) : (a.completion > b.completion);
+			case 5: // Last Played
+				if (a.lastPlayed == 0 && b.lastPlayed == 0) {
+					return a.title < b.title;
+				}
+				if (a.lastPlayed == 0) {
+					return false;  // a goes after b
+				}
+				if (b.lastPlayed == 0) {
+					return true;   // a goes before b
+				}
+				return sortAscending ? (a.lastPlayed < b.lastPlayed) : (a.lastPlayed > b.lastPlayed);
+			case 6: { // Recent Episode Air Date
+				const bool notYetAiredA = (a.recentAirDate > 0 && a.recentAirDate > currentTimestamp);
+				const bool notYetAiredB = (b.recentAirDate > 0 && b.recentAirDate > currentTimestamp);
+				if (notYetAiredA != notYetAiredB) {
+					return notYetAiredB;  // aired comes before not-yet-aired
+				}
+				if (a.recentAirDate == 0 && b.recentAirDate == 0) {
+					return a.cachedTitle < b.cachedTitle;
+				}
+				if (a.recentAirDate == 0) {
+					return false;  // a goes after b
+				}
+				if (b.recentAirDate == 0) {
+					return true;   // a goes before b
+				}
+				return sortAscending ? (a.recentAirDate < b.recentAirDate) : (a.recentAirDate > b.recentAirDate);
+			}
+			default:
+				return false;
+			}
+		});
+
+	animeIds.clear();
+	animeIds.reserve(entries.size());
+	for (const SortEntry& e : entries) {
+		animeIds.append(e.aid);
+	}
+
 	// Update the card manager with the new order
 	cardManager->setAnimeIdList(animeIds, false);  // Chain mode is disabled when in regular sorting mode
 	
@@ -4406,6 +4520,7 @@ void Window::loadMylistAsCards()
 // Load alternative titles from anime_titles table for filtering
 void Window::loadAnimeAlternativeTitlesForFiltering()
 {
+	const MainThreadPhaseGuard phaseGuard("Window::loadAnimeAlternativeTitlesForFiltering");
 	animeAlternativeTitlesCache.clear();
 	
 	QSqlDatabase db = QSqlDatabase::database();

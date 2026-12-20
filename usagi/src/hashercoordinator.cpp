@@ -3,6 +3,8 @@
 #include "anidbapi.h"
 #include "hasherthreadpool.h"
 #include "logger.h"
+#include "mainlooppping.h"
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QListView>
 #include <QTreeView>
@@ -19,6 +21,7 @@ extern HasherThreadPool *hasherThreadPool;
 // Define static const members
 const int HasherCoordinator::HASHED_FILES_BATCH_SIZE;
 const int HasherCoordinator::HASHED_FILES_TIMER_INTERVAL;
+const int HasherCoordinator::HASHED_FILES_TIME_BUDGET_MS;
 
 HasherCoordinator::HasherCoordinator(AniDBApi *adbapi, QWidget *parent)
     : QObject(parent)
@@ -838,14 +841,18 @@ void HasherCoordinator::queueHashedFileForProcessing(const HashingTask &task)
 
 void HasherCoordinator::processPendingHashedFiles()
 {
-    // Extract a batch of tasks from the queue
+    const MainThreadPhaseGuard phaseGuard("HasherCoordinator::processPendingHashedFiles");
+    QElapsedTimer tickTimer;
+    tickTimer.start();
+
+    // Extract a small batch of tasks from the queue
     QList<HashingTask> tasksToProcess;
     {
         QMutexLocker locker(&m_deferredProcessingMutex);
-        
-        // Take up to HASHED_FILES_BATCH_SIZE tasks from the queue
-        // Use takeLast() to avoid O(n) shifting on each removal (LIFO instead of FIFO)
-        // Processing order doesn't matter - all tasks are independent API calls
+
+        // Take up to HASHED_FILES_BATCH_SIZE tasks from the queue.
+        // Use takeLast() to avoid O(n) shifting on each removal (LIFO instead of FIFO).
+        // Processing order doesn't matter - all tasks are independent API calls.
         int batchSize = qMin(HASHED_FILES_BATCH_SIZE, m_pendingHashedFilesQueue.size());
         tasksToProcess.reserve(batchSize);
         for (int i = 0; i < batchSize; ++i) {
@@ -878,11 +885,20 @@ void HasherCoordinator::processPendingHashedFiles()
             identifyResults = m_adbapi->batchLocalIdentify(sizeHashPairs);
         }
 
-        // Process tasks outside the mutex lock
-        // Order doesn't matter - each task is an independent set of API calls
-        for (const HashingTask &task : tasksToProcess) {
+        // Wrap all per-file API packet inserts in one transaction so SQLite
+        // does not fsync once per packet (the previous per-file bottleneck).
+        const bool inTransaction = m_adbapi->beginTransaction();
+
+        // Process tasks outside the mutex lock, with a time budget so a batch
+        // can never monopolize the main loop. Unprocessed tasks go back to the
+        // queue for the next tick.
+        int processedCount = 0;
+        int nextTaskIndex = 0;
+        for (; nextTaskIndex < tasksToProcess.size(); ++nextTaskIndex) {
+            const HashingTask &task = tasksToProcess[nextTaskIndex];
             const int row = task.rowIndex();
             if (row < 0 || row >= m_hashes->rowCount()) {
+                processedCount++;
                 continue;
             }
 
@@ -898,6 +914,11 @@ void HasherCoordinator::processPendingHashedFiles()
 
             if (!task.addToMylist()) {
                 LOG(QString("Skipping API processing for already-hashed file: %1 (addToMylist=false)").arg(task.filename()));
+                processedCount++;
+                if (tickTimer.elapsed() >= HASHED_FILES_TIME_BUDGET_MS) {
+                    nextTaskIndex++;
+                    break;
+                }
                 continue;
             }
 
@@ -939,10 +960,42 @@ void HasherCoordinator::processPendingHashedFiles()
                     status2Paths.append(task.filePath());
                 }
             }
+            processedCount++;
+
+            if (nextTaskIndex + 1 < tasksToProcess.size()
+                && tickTimer.elapsed() >= HASHED_FILES_TIME_BUDGET_MS) {
+                nextTaskIndex++;
+                break;
+            }
+        }
+
+        if (inTransaction) {
+            if (!m_adbapi->commitTransaction()) {
+                LOG("HasherCoordinator: failed to commit deferred packet transaction, rolling back");
+                m_adbapi->rollbackTransaction();
+            }
+        }
+
+        if (nextTaskIndex < tasksToProcess.size()) {
+            QMutexLocker locker(&m_deferredProcessingMutex);
+            for (int i = nextTaskIndex; i < tasksToProcess.size(); ++i) {
+                m_pendingHashedFilesQueue.append(tasksToProcess[i]);
+            }
         }
 
         if (!status2Paths.isEmpty()) {
             m_adbapi->batchUpdateLocalFileStatus(status2Paths, 2);
+        }
+
+        const qint64 elapsedMs = tickTimer.elapsed();
+        if (elapsedMs >= 100) {
+            int remaining = 0;
+            {
+                QMutexLocker locker(&m_deferredProcessingMutex);
+                remaining = m_pendingHashedFilesQueue.size();
+            }
+            LOG(QString("HasherCoordinator: deferred tick processed %1/%2 file(s) in %3 ms (%4 remaining)")
+                .arg(processedCount).arg(tasksToProcess.size()).arg(elapsedMs).arg(remaining));
         }
     }
     

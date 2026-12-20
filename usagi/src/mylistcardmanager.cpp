@@ -1,4 +1,5 @@
 #include "mylistcardmanager.h"
+#include "mainlooppping.h"
 #include "virtualflowlayout.h"
 #include "animeutils.h"
 #include "logger.h"
@@ -632,6 +633,7 @@ void MyListCardManager::loadRelationDataForAnime(int aid) const
 
 void MyListCardManager::sortChains(AnimeChain::SortCriteria criteria, bool ascending)
 {
+    const MainThreadPhaseGuard phaseGuard("MyListCardManager::sortChains");
     QMutexLocker locker(&m_mutex);
     
     if (!m_chainModeEnabled || m_displayedChains.isEmpty()) {
@@ -2053,6 +2055,7 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
     if (aids.isEmpty()) {
         return;
     }
+    const MainThreadPhaseGuard phaseGuard(QStringLiteral("MyListCardManager::preloadCardCreationData(%1)").arg(aids.size()));
     
     // Mark data as NOT ready at start of preload
     {
@@ -2472,6 +2475,7 @@ void MyListCardManager::preloadRelationDataForChainExpansion(const QList<int>& b
 
 void MyListCardManager::buildChainsFromCache()
 {
+    const MainThreadPhaseGuard phaseGuard("MyListCardManager::buildChainsFromCache");
     const quint64 buildSeq = ++s_buildChainsFromCacheSequence;
     LOG(QString("[MyListCardManager] buildChainsFromCache[%1] enter: manager=%2")
         .arg(buildSeq)

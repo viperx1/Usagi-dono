@@ -39,6 +39,7 @@
 #include <QtWidgets/QGroupBox>
 #include <QXmlStreamReader>
 #include <QThread>
+#include <functional>
 #include "hash/ed2k.h"
 #include "anidbapi.h"
 #include "epno.h"
@@ -413,6 +414,27 @@ private:
 	QThread *animeTitlesLoadingThread;
 	QThread *unboundFilesLoadingThread;
 	void startBackgroundLoading();
+
+	// Main-thread chunked startup / UI insertion helpers
+	void preloadCardCreationDataChunked(const QList<int>& aids, int chunkSize, std::function<void()> onDone);
+	void processNextPreloadChunk();
+	void loadAnimeAlternativeTitlesForFilteringChunked(std::function<void()> onDone);
+	void processNextAlternativeTitlesChunk();
+	void continueMylistLoadingAfterPreload();
+	void continueMylistLoadingAfterAllAnimePreload();
+	void continueMylistLoadingAfterAltTitles();
+	void processPendingUnboundFilesChunk();
+	QList<int> m_pendingPreloadAids;
+	int m_pendingPreloadIndex = 0;
+	int m_pendingPreloadChunkSize = 200;
+	std::function<void()> m_preloadDoneCallback;
+	QList<int> m_pendingAltTitleAids;
+	int m_pendingAltTitleIndex = 0;
+	std::function<void()> m_altTitlesDoneCallback;
+	QList<LocalFileInfo> m_pendingUnboundUiFiles;
+	int m_pendingUnboundUiIndex = 0;
+	int m_pendingUnboundUiLoaded = 0;
+	bool m_unboundUiChunkActive = false;
 	
 	// Mutex for protecting shared data between threads
 	QMutex backgroundLoadingMutex;

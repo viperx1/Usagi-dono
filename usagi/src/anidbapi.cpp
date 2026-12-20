@@ -3681,6 +3681,21 @@ void AniDBApi::batchUpdateLocalFileHashes(const QList<QPair<QString, QString>>& 
 	batchUpdateLocalFileHashesWithSizes(pathHashPairs, QHash<QString, qint64>(), status);
 }
 
+bool AniDBApi::beginTransaction()
+{
+	return db.transaction();
+}
+
+bool AniDBApi::commitTransaction()
+{
+	return db.commit();
+}
+
+void AniDBApi::rollbackTransaction()
+{
+	db.rollback();
+}
+
 void AniDBApi::batchUpdateLocalFileHashesWithSizes(const QList<QPair<QString, QString>>& pathHashPairs,
                                                    const QHash<QString, qint64>& fileSizes, int status)
 {
