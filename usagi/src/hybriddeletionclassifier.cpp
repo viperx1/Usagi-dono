@@ -174,7 +174,8 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     q.prepare("SELECT m.aid, m.eid, lf.path, a.nameromaji, "
               "m.deletion_locked, a.hidden, m.viewed, "
               "f.fid, f.state, f.quality, f.lang_dub, f.lang_sub, "
-              "f.gid, g.name, f.size, e.epno "
+              "f.gid, g.name, f.size, e.epno, "
+              "f.bitrate_video, f.resolution, f.codec_video, f.length "
               "FROM mylist m "
               "LEFT JOIN local_files lf ON lf.id = m.local_file "
               "LEFT JOIN anime a ON a.aid = m.aid "
@@ -206,6 +207,10 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     const QString groupName  = q.value(13).toString();
     const qint64 fileSize    = q.value(14).toLongLong();
     const QString epno       = q.value(15).toString();
+    const int bitrateKbps    = q.value(16).toInt();
+    const QString resolution = q.value(17).toString();
+    const QString codec      = q.value(18).toString();
+    const qint64 lengthSecs  = q.value(19).toLongLong();
 
     c.gid        = gid;
     c.groupName  = groupName;
@@ -276,7 +281,7 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     if (viewed > 0) {
         DeletionCandidate t3 = classifyTier3(
             lid,
-            computeStorageCost(fileSize),
+            computeStorageDensity(fileSize, bitrateKbps, resolution, codec, lengthSecs),
             c.aid,
             c.eid,
             computeWatchDistanceInfo(c.aid, epno));
@@ -347,17 +352,30 @@ HybridDeletionClassifier::computeWatchDistanceInfo(int aid, const QString &epno)
     return info;
 }
 
-double HybridDeletionClassifier::computeStorageCost(qint64 fileSize) const
+double HybridDeletionClassifier::computeStorageDensity(
+        qint64 fileSize, int bitrateKbps, const QString &resolution,
+        const QString &codec, qint64 lengthSeconds) const
 {
-    if (fileSize <= 0) {
-        return NEUTRAL_FACTOR_VALUE;
+    double bitrateMbps = 0.0;
+    if (bitrateKbps > 0) {
+        bitrateMbps = bitrateKbps / 1000.0;
+    } else if (fileSize > 0 && lengthSeconds > 0) {
+        bitrateMbps = (static_cast<double>(fileSize) * 8.0 / lengthSeconds) / 1000000.0;
     }
-    // Log-scale size relative to a fixed global reference, inverted so the
-    // factor follows the common convention: higher = cheaper to keep.
-    const double normalizedSize =
-        std::log1p(static_cast<double>(fileSize)) /
-        std::log1p(static_cast<double>(STORAGE_COST_REFERENCE_BYTES));
-    return qBound(0.0, 1.0 - normalizedSize, 1.0);
+    if (bitrateMbps <= 0.0) {
+        return 0.0;  // No known bitrate -> no storage penalty.
+    }
+
+    const double megapixels = m_sessionManager.getResolutionMegapixels(resolution);
+    const double resolutionScale = megapixels / 2.07;
+    const double codecEfficiency = m_sessionManager.getCodecEfficiency(codec);
+    if (resolutionScale <= 0.0 || codecEfficiency <= 0.0) {
+        return 0.0;
+    }
+
+    // Raw bitrate density in 1080p H.264-equivalent Mbps. No baseline or
+    // threshold: higher = more bits per pixel per codec-efficiency unit.
+    return qMax(0.0, bitrateMbps / (resolutionScale * codecEfficiency));
 }
 
 double HybridDeletionClassifier::computeWatchRecency(int aid, int eid) const
@@ -406,14 +424,14 @@ double HybridDeletionClassifier::computeViewPercentage(int aid) const
     return qBound(0.0, static_cast<double>(watchedEpisodes) / totalEpisodes, 1.0);
 }
 
-QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost,
+QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageDensity,
                                                               int aid, int eid) const
 {
     QMap<QString, double> factors;
 
-    // storage_cost: inverted global log-size scale, higher = smaller file
-    // (cheaper to keep); 0.5 when size is unknown.
-    factors["storage_cost"] = qBound(0.0, storageCost, 1.0);
+    // storage_cost: procedural raw bitrate density (1080p H.264-equivalent
+    // Mbps), higher = more deletable; 0 when bitrate is unknown.
+    factors["storage_cost"] = qMax(0.0, storageDensity);
 
     // watch_recency: exponential decay with a 30-day time constant, higher =
     // watched more recently; 0.5 when no timestamp is known.
@@ -435,7 +453,8 @@ QMap<QString, double> HybridDeletionClassifier::normalizeFactors(int lid) const
 
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
-    q.prepare("SELECT m.aid, m.eid, f.size FROM mylist m "
+    q.prepare("SELECT m.aid, m.eid, f.size, f.bitrate_video, f.resolution, "
+              "f.codec_video, f.length FROM mylist m "
               "LEFT JOIN file f ON f.fid = m.fid "
               "WHERE m.lid = :lid");
     q.bindValue(":lid", lid);
@@ -443,9 +462,15 @@ QMap<QString, double> HybridDeletionClassifier::normalizeFactors(int lid) const
         const int aid = q.value(0).toInt();
         const int eid = q.value(1).toInt();
         const qint64 fileSize = q.value(2).toLongLong();
-        return buildFactors(computeStorageCost(fileSize), aid, eid);
+        const int bitrateKbps = q.value(3).toInt();
+        const QString resolution = q.value(4).toString();
+        const QString codec = q.value(5).toString();
+        const qint64 lengthSeconds = q.value(6).toLongLong();
+        return buildFactors(
+            computeStorageDensity(fileSize, bitrateKbps, resolution, codec, lengthSeconds),
+            aid, eid);
     }
-    return buildFactors(NEUTRAL_FACTOR_VALUE, 0, 0);
+    return buildFactors(0.0, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +588,7 @@ DeletionCandidate HybridDeletionClassifier::classifyTier2(int lid, int eid,
 
 DeletionCandidate HybridDeletionClassifier::classifyTier3(
         int lid,
-        double storageCost,
+        double storageDensity,
         int aid,
         int eid,
         const WatchDistanceInfo &watchInfo) const
@@ -571,11 +596,13 @@ DeletionCandidate HybridDeletionClassifier::classifyTier3(
     DeletionCandidate c;
     c.lid = lid;
     c.tier = DeletionTier::LEARNED_PREFERENCE;
-    c.factorValues = buildFactors(storageCost, aid, eid);
+    c.factorValues = buildFactors(storageDensity, aid, eid);
     const double learnedScore = m_learner.computeScore(c.factorValues);
     const double viewPenalty = VIEW_PERCENTAGE_FIXED_WEIGHT
                              * c.factorValues.value("view_percentage", NEUTRAL_FACTOR_VALUE);
-    c.learnedScore = learnedScore - watchInfo.penalty - viewPenalty;
+    const double storagePenalty = STORAGE_COST_FIXED_WEIGHT
+                                * c.factorValues.value("storage_cost", 0.0);
+    c.learnedScore = learnedScore - watchInfo.penalty - viewPenalty - storagePenalty;
     if (watchInfo.known) {
         c.reason = QString("Score: %1 (watch distance: %2 eps, chain avg %3, penalty -%4)")
             .arg(c.learnedScore, 0, 'f', 2)

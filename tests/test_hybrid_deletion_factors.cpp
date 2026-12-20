@@ -29,11 +29,17 @@ private slots:
     void testViewPercentageNeutralWithoutSession();
     void testViewPercentageUsesChainTotals();
     void testViewPercentageProceduralPenalty();
+    void testStorageDensityRanksRawBitrate();
+    void testStorageDensityNormalizesResolutionAndCodec();
+    void testStorageDensityFallbackToSizeAndLength();
+    void testStorageDensityNoPenaltyWhenUnknown();
 
 private:
     void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
     void insertFile(int lid, int aid, int eid, int fid, qint64 size,
-                    const QString &path, int episodeNumber);
+                    const QString &path, int episodeNumber,
+                    int bitrateKbps = 0, const QString &resolution = QString(),
+                    const QString &codec = QString(), qint64 lengthSeconds = 0);
 };
 
 void TestHybridDeletionFactors::initTestCase()
@@ -54,7 +60,9 @@ void TestHybridDeletionFactors::initTestCase()
              qPrintable(q.lastError().text()));
     QVERIFY2(q.exec("CREATE TABLE file ("
                     "fid INTEGER PRIMARY KEY, state INTEGER DEFAULT 0, quality TEXT, "
-                    "lang_dub TEXT, lang_sub TEXT, gid INTEGER DEFAULT 0, size BIGINT DEFAULT 0)"),
+                    "lang_dub TEXT, lang_sub TEXT, gid INTEGER DEFAULT 0, size BIGINT DEFAULT 0, "
+                    "bitrate_video INTEGER DEFAULT 0, resolution TEXT, codec_video TEXT, "
+                    "length INTEGER DEFAULT 0)"),
              qPrintable(q.lastError().text()));
     QVERIFY2(q.exec("CREATE TABLE `group` (gid INTEGER PRIMARY KEY, name TEXT)"),
              qPrintable(q.lastError().text()));
@@ -126,7 +134,9 @@ void TestHybridDeletionFactors::insertAnime(int aid, int eptotal, int prequel, i
 }
 
 void TestHybridDeletionFactors::insertFile(int lid, int aid, int eid, int fid, qint64 size,
-                                            const QString &path, int episodeNumber)
+                                            const QString &path, int episodeNumber,
+                                            int bitrateKbps, const QString &resolution,
+                                            const QString &codec, qint64 lengthSeconds)
 {
     QSqlQuery q(QSqlDatabase::database());
     q.prepare("INSERT OR IGNORE INTO local_files (path) VALUES (?)");
@@ -142,9 +152,14 @@ void TestHybridDeletionFactors::insertFile(int lid, int aid, int eid, int fid, q
     q.addBindValue(QString::number(episodeNumber));
     QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
 
-    q.prepare("INSERT OR IGNORE INTO file (fid, size) VALUES (?, ?)");
+    q.prepare("INSERT OR IGNORE INTO file (fid, size, bitrate_video, resolution, "
+              "codec_video, length) VALUES (?, ?, ?, ?, ?, ?)");
     q.addBindValue(fid);
     q.addBindValue(size);
+    q.addBindValue(bitrateKbps);
+    q.addBindValue(resolution);
+    q.addBindValue(codec);
+    q.addBindValue(lengthSeconds);
     QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
 
     q.prepare("INSERT INTO mylist (lid, aid, eid, fid, local_file, viewed) "
@@ -310,6 +325,81 @@ void TestHybridDeletionFactors::testViewPercentageProceduralPenalty()
     const DeletionCandidate partial = classifier.classify(2);
     // Fixed negative coefficient: higher watched progress lowers keep score.
     QVERIFY(full.learnedScore < partial.learnedScore);
+}
+
+void TestHybridDeletionFactors::testStorageDensityRanksRawBitrate()
+{
+    insertAnime(40, 12);
+    insertFile(1, 40, 401, 801, 200LL * 1024 * 1024, "/test/8mbps.mkv", 1,
+               8000, "1080p", "H.264", 1200);
+    insertFile(2, 40, 402, 802, 200LL * 1024 * 1024, "/test/2mbps.mkv", 2,
+               2000, "1080p", "H.264", 1200);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const auto high = classifier.normalizeFactors(1);
+    const auto low = classifier.normalizeFactors(2);
+    QVERIFY(qAbs(high.value("storage_cost") - 8.0) < 0.01);
+    QVERIFY(qAbs(low.value("storage_cost") - 2.0) < 0.01);
+
+    const DeletionCandidate highCand = classifier.classify(1);
+    const DeletionCandidate lowCand = classifier.classify(2);
+    QVERIFY(qAbs(qAbs(highCand.learnedScore - lowCand.learnedScore) - 0.6) < 0.01);
+    QVERIFY(highCand.learnedScore < lowCand.learnedScore);
+}
+
+void TestHybridDeletionFactors::testStorageDensityNormalizesResolutionAndCodec()
+{
+    insertAnime(41, 12);
+    // 0.47 Mbps HEVC at 640x480 has higher density than 2.4 Mbps HEVC at 1080p.
+    insertFile(1, 41, 411, 811, 200LL * 1024 * 1024, "/test/480p.mkv", 1,
+               470, "640x480", "HEVC", 1200);
+    insertFile(2, 41, 412, 812, 200LL * 1024 * 1024, "/test/1080p.mkv", 2,
+               2400, "1080p", "HEVC", 1200);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const auto sd = classifier.normalizeFactors(1);
+    const auto hd = classifier.normalizeFactors(2);
+    QVERIFY(qAbs(sd.value("storage_cost") - 6.33) < 0.05);
+    QVERIFY(qAbs(hd.value("storage_cost") - 4.8) < 0.01);
+    QVERIFY(sd.value("storage_cost") > hd.value("storage_cost"));
+}
+
+void TestHybridDeletionFactors::testStorageDensityFallbackToSizeAndLength()
+{
+    insertAnime(42, 12);
+    // 50 MB over 100 s = 4 Mbps equivalent at 1080p H.264.
+    insertFile(1, 42, 421, 821, 50000000LL, "/test/fallback.mkv", 1,
+               0, "1080p", "H.264", 100);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const auto factors = classifier.normalizeFactors(1);
+    QVERIFY(qAbs(factors.value("storage_cost") - 4.0) < 0.01);
+}
+
+void TestHybridDeletionFactors::testStorageDensityNoPenaltyWhenUnknown()
+{
+    insertAnime(43, 12);
+    insertFile(1, 43, 431, 831, 200LL * 1024 * 1024, "/test/unknown.mkv", 1);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const auto factors = classifier.normalizeFactors(1);
+    QCOMPARE(factors.value("storage_cost"), 0.0);
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

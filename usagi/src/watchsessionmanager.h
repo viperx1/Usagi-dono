@@ -378,6 +378,7 @@ private:
     QString getFileResolution(int lid) const;  // Get resolution for this file
     QString getFileCodec(int lid) const;  // Get video codec for this file (e.g., "H.264", "H.265", "AV1")
     double getCodecEfficiency(const QString& codec) const;  // Get codec compression efficiency (H.264=1.0, H.265=0.5, AV1=0.35)
+    double getResolutionMegapixels(const QString& resolution) const;
     double calculateExpectedBitrate(const QString& resolution, const QString& codec) const;  // Calculate expected bitrate for resolution and codec
     
     // Gap detection and series continuity helpers

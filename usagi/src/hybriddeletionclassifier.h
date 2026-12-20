@@ -64,18 +64,20 @@ private:
         double penalty = 0.0;   ///< Fixed deduction from keepScore (higher = more deletable)
     };
 
-    DeletionCandidate classifyTier3(int lid, double storageCost,
+    DeletionCandidate classifyTier3(int lid, double storageDensity,
                                     int aid, int eid,
                                     const WatchDistanceInfo &watchInfo) const;
-    QMap<QString, double> buildFactors(double storageCost, int aid, int eid) const;
+    QMap<QString, double> buildFactors(double storageDensity, int aid, int eid) const;
     WatchDistanceInfo computeWatchDistanceInfo(int aid, const QString &epno) const;
-    double computeStorageCost(qint64 fileSize) const;
+    double computeStorageDensity(qint64 fileSize, int bitrateKbps,
+                                 const QString &resolution, const QString &codec,
+                                 qint64 lengthSeconds) const;
     double computeWatchRecency(int aid, int eid) const;
     double computeViewPercentage(int aid) const;
 
     static constexpr double WATCH_DISTANCE_FIXED_WEIGHT = 0.5;
     static constexpr double VIEW_PERCENTAGE_FIXED_WEIGHT = 0.5;
-    static constexpr qint64 STORAGE_COST_REFERENCE_BYTES = 4LL * 1024 * 1024 * 1024;
+    static constexpr double STORAGE_COST_FIXED_WEIGHT = 0.1;
     static constexpr double WATCH_RECENCY_TIME_CONSTANT_DAYS = 30.0;
     static constexpr double NEUTRAL_FACTOR_VALUE = 0.5;
 

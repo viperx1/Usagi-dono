@@ -1336,6 +1336,40 @@ double WatchSessionManager::getCodecEfficiency(const QString& codec) const
     return 1.0;
 }
 
+double WatchSessionManager::getResolutionMegapixels(const QString& resolution) const
+{
+    double megapixels = 0.0;
+    QString resLower = resolution.toLower();
+
+    // Parse explicit WxH format first so e.g. 640x480 isn't mistaken for 480p.
+    static const QRegularExpression widthHeightRegex(R"((\d+)\s*[x×]\s*(\d+))");
+    QRegularExpressionMatch match = widthHeightRegex.match(resolution);
+    if (match.hasMatch()) {
+        int width = match.captured(1).toInt();
+        int height = match.captured(2).toInt();
+        return (width * height) / 1000000.0;
+    }
+
+    // Common named resolutions
+    if (resLower.contains("480p") || resLower.contains("480")) {
+        megapixels = 0.41;  // 854×480
+    } else if (resLower.contains("720p") || resLower.contains("720")) {
+        megapixels = 0.92;  // 1280×720
+    } else if (resLower.contains("1080p") || resLower.contains("1080")) {
+        megapixels = 2.07;  // 1920×1080
+    } else if (resLower.contains("1440p") || resLower.contains("1440") || resLower.contains("2k")) {
+        megapixels = 3.69;  // 2560×1440
+    } else if (resLower.contains("2160p") || resLower.contains("2160") || resLower.contains("4k")) {
+        megapixels = 8.29;  // 3840×2160
+    } else if (resLower.contains("4320p") || resLower.contains("4320") || resLower.contains("8k")) {
+        megapixels = 33.18;  // 7680×4320
+    } else {
+        // Default to 1080p if unable to parse
+        megapixels = 2.07;
+    }
+    return megapixels;
+}
+
 double WatchSessionManager::calculateExpectedBitrate(const QString& resolution, const QString& codec) const
 {
     // Get baseline bitrate from settings (in Mbps, default 3.5 for H.264 at 1080p)
@@ -1354,35 +1388,7 @@ double WatchSessionManager::calculateExpectedBitrate(const QString& resolution, 
     }
     
     // Parse resolution to get megapixels
-    double megapixels = 0.0;
-    QString resLower = resolution.toLower();
-    
-    // Common named resolutions
-    if (resLower.contains("480p") || resLower.contains("480")) {
-        megapixels = 0.41;  // 854×480
-    } else if (resLower.contains("720p") || resLower.contains("720")) {
-        megapixels = 0.92;  // 1280×720
-    } else if (resLower.contains("1080p") || resLower.contains("1080")) {
-        megapixels = 2.07;  // 1920×1080
-    } else if (resLower.contains("1440p") || resLower.contains("1440") || resLower.contains("2k")) {
-        megapixels = 3.69;  // 2560×1440
-    } else if (resLower.contains("2160p") || resLower.contains("2160") || resLower.contains("4k")) {
-        megapixels = 8.29;  // 3840×2160
-    } else if (resLower.contains("4320p") || resLower.contains("4320") || resLower.contains("8k")) {
-        megapixels = 33.18;  // 7680×4320
-    } else {
-        // Try to parse as WxH format
-        static const QRegularExpression widthHeightRegex(R"((\d+)\s*[x×]\s*(\d+))");
-        QRegularExpressionMatch match = widthHeightRegex.match(resolution);
-        if (match.hasMatch()) {
-            int width = match.captured(1).toInt();
-            int height = match.captured(2).toInt();
-            megapixels = (width * height) / 1000000.0;
-        } else {
-            // Default to 1080p if unable to parse
-            megapixels = 2.07;
-        }
-    }
+    double megapixels = getResolutionMegapixels(resolution);
     
     // Calculate expected bitrate using the formula
     // bitrate = base_bitrate × (resolution_megapixels / 2.07)

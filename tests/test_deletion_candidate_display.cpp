@@ -306,7 +306,9 @@ void TestDeletionCandidateDisplay::testAnimeRatingNotLearnable()
     QVERIFY(!FactorWeightLearner::factorNames().contains("group_status"));
     QVERIFY(!FactorWeightLearner::factorNames().contains("watch_distance"));
     QVERIFY(!FactorWeightLearner::factorNames().contains("view_percentage"));
-    QCOMPARE(FactorWeightLearner::factorNames().size(), 2);
+    QVERIFY(!FactorWeightLearner::factorNames().contains("storage_cost"));
+    QCOMPARE(FactorWeightLearner::factorNames().size(), 1);
+    QVERIFY(FactorWeightLearner::factorNames().contains("watch_recency"));
 
     FactorWeightLearner learner;
     learner.ensureTablesExist();
@@ -321,11 +323,13 @@ void TestDeletionCandidateDisplay::testAnimeRatingNotLearnable()
            "VALUES ('watch_distance', 0.3, 1)");
     q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
            "VALUES ('view_percentage', 0.6, 2)");
+    q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
+           "VALUES ('storage_cost', 0.7, 2)");
     learner.ensureTablesExist();
 
     QVERIFY(q.exec("SELECT COUNT(*) FROM deletion_factor_weights "
                    "WHERE factor IN ('anime_rating', 'size_weighted_distance', "
-                   "'group_status', 'watch_distance', 'view_percentage')"));
+                   "'group_status', 'watch_distance', 'view_percentage', 'storage_cost')"));
     QVERIFY(q.next());
     QCOMPARE(q.value(0).toInt(), 0);
 }
@@ -345,19 +349,17 @@ void TestDeletionCandidateDisplay::testRecordChoiceAdjustsWeights()
     deletedFactors["watch_recency"]           = 0.2;
     deletedFactors["view_percentage"]         = 0.2;
 
-    // Single target: only storage_cost may change, even though other factors differ.
+    // Procedural factors are not learnable and must be ignored.
     learner.recordChoice(1, 2, "storage_cost", keptFactors, deletedFactors);
+    learner.recordChoice(1, 2, "view_percentage", keptFactors, deletedFactors);
+    QCOMPARE(learner.getWeight("watch_recency"), 0.0);
+    QCOMPARE(learner.totalChoicesMade(), 0);
 
-    QVERIFY(qAbs(learner.getWeight("storage_cost") - 0.1) < 0.001);
-    QVERIFY(qAbs(learner.getWeight("watch_recency") - 0.0) < 0.001);
-    QVERIFY(qAbs(learner.getWeight("view_percentage") - 0.0) < 0.001);
-    QCOMPARE(learner.totalChoicesMade(), 1);
-
-    // A second choice targeting another factor adjusts only that factor.
-    learner.recordChoice(3, 4, "watch_recency", keptFactors, deletedFactors);
-    QVERIFY(qAbs(learner.getWeight("storage_cost") - 0.1) < 0.001);
+    // A valid single-factor choice updates only that factor.
+    learner.recordChoice(1, 2, "watch_recency", keptFactors, deletedFactors);
     QVERIFY(qAbs(learner.getWeight("watch_recency") - 0.1) < 0.001);
-    QCOMPARE(learner.totalChoicesMade(), 2);
+    QCOMPARE(learner.getWeight("storage_cost"), 0.0);
+    QCOMPARE(learner.totalChoicesMade(), 1);
 }
 
 void TestDeletionCandidateDisplay::testComputeScoreWithZeroWeights()
@@ -374,21 +376,18 @@ void TestDeletionCandidateDisplay::testComputeScoreWithNonZeroWeights()
     FactorWeightLearner learner;
     learner.ensureTablesExist();
 
-    // Five choices push storage_cost weight to +0.5.
+    // Five choices push watch_recency weight to +0.5.
     QMap<QString, double> kf, df;
-    kf["storage_cost"] = 1.0; kf["watch_recency"] = 0.5;
-    kf["view_percentage"] = 0.5;
-    df["storage_cost"] = 0.0; df["watch_recency"] = 0.5;
-    df["view_percentage"] = 0.5;
+    kf["watch_recency"] = 1.0;
+    df["watch_recency"] = 0.0;
 
     for (int i = 0; i < 5; ++i) {
-        learner.recordChoice(1, 2, "storage_cost", kf, df);
+        learner.recordChoice(1, 2, "watch_recency", kf, df);
     }
 
     QMap<QString, double> testFactors;
-    testFactors["storage_cost"] = 0.8;
-    testFactors["watch_recency"] = 0.0;
-    testFactors["view_percentage"] = 0.0;
+    testFactors["watch_recency"] = 0.8;
+    testFactors["storage_cost"] = 1.0;
 
     double score = learner.computeScore(testFactors);
     QVERIFY(qAbs(score - 0.4) < 0.01);
@@ -400,16 +399,14 @@ void TestDeletionCandidateDisplay::testIsTrainedRequires50Choices()
     learner.ensureTablesExist();
 
     QMap<QString, double> kf, df;
-    kf["storage_cost"] = 0.8; df["storage_cost"] = 0.2;
-    kf["watch_recency"] = 0.5; df["watch_recency"] = 0.5;
-    kf["view_percentage"] = 0.5; df["view_percentage"] = 0.5;
+    kf["watch_recency"] = 0.8; df["watch_recency"] = 0.2;
 
     for (int i = 0; i < 49; ++i) {
-        learner.recordChoice(1, 2, "storage_cost", kf, df);
+        learner.recordChoice(1, 2, "watch_recency", kf, df);
     }
     QVERIFY(!learner.isTrained());
 
-    learner.recordChoice(1, 2, "storage_cost", kf, df);
+    learner.recordChoice(1, 2, "watch_recency", kf, df);
     QVERIFY(learner.isTrained());
     QCOMPARE(learner.totalChoicesMade(), 50);
 }
@@ -420,12 +417,10 @@ void TestDeletionCandidateDisplay::testResetAllWeights()
     learner.ensureTablesExist();
 
     QMap<QString, double> kf, df;
-    kf["storage_cost"] = 0.8; df["storage_cost"] = 0.2;
-    kf["watch_recency"] = 0.5; df["watch_recency"] = 0.5;
-    kf["view_percentage"] = 0.5; df["view_percentage"] = 0.5;
+    kf["watch_recency"] = 0.8; df["watch_recency"] = 0.2;
 
-    learner.recordChoice(1, 2, "storage_cost", kf, df);
-    QVERIFY(learner.getWeight("storage_cost") != 0.0);
+    learner.recordChoice(1, 2, "watch_recency", kf, df);
+    QVERIFY(learner.getWeight("watch_recency") != 0.0);
 
     learner.resetAllWeights();
     for (const QString &f : FactorWeightLearner::factorNames()) {
@@ -440,12 +435,10 @@ void TestDeletionCandidateDisplay::testMinFactorDifferenceIgnored()
     learner.ensureTablesExist();
 
     QMap<QString, double> kf, df;
-    // All factors differ by less than MIN_FACTOR_DIFFERENCE (0.01)
-    kf["storage_cost"] = 0.500; df["storage_cost"] = 0.505;
-    kf["watch_recency"] = 0.5; df["watch_recency"] = 0.5;
-    kf["view_percentage"] = 0.5; df["view_percentage"] = 0.5;
+    // Factor differs by less than MIN_FACTOR_DIFFERENCE (0.01)
+    kf["watch_recency"] = 0.500; df["watch_recency"] = 0.505;
 
-    learner.recordChoice(1, 2, "storage_cost", kf, df);
+    learner.recordChoice(1, 2, "watch_recency", kf, df);
     for (const QString &f : FactorWeightLearner::factorNames()) {
         QCOMPARE(learner.getWeight(f), 0.0);
     }

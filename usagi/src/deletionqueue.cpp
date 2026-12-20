@@ -211,10 +211,6 @@ QStringList differingFactors(const DeletionCandidate &a, const DeletionCandidate
 
 QString factorPromptReason(const QString &factor)
 {
-    if (factor == QLatin1String("storage_cost")) {
-        return QStringLiteral("Only storage_cost differs (file size). "
-                              "This choice updates only the storage_cost weight.");
-    }
     if (factor == QLatin1String("watch_recency")) {
         return QStringLiteral("Only watch_recency differs (last watched). "
                               "This choice updates only the watch_recency weight.");
