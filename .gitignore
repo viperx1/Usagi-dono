@@ -49,6 +49,7 @@ anime/
 *.tgz
 mylist.csv
 changelog.txt
+*.log
 _codeql_build_dir/
 
 # User settings
