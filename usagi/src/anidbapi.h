@@ -130,6 +130,13 @@ private:
 	QNetworkAccessManager *networkManager;
 	QDateTime lastAnimeTitlesUpdate;
 	QDateTime lastCalendarCheck;  // Track last CALENDAR check
+	// Chunked anime titles parse state (keeps the main event loop responsive)
+	QByteArray m_animeTitlesPendingData;
+	int m_animeTitlesParsePos = 0;
+	int m_animeTitlesParsedCount = 0;
+	bool m_animeTitlesParsing = false;
+	void startAsyncAnimeTitlesParse(const QByteArray &data);
+	void processAnimeTitlesParseChunk();
 	
 	// Export notification checking
 	QTimer *notifyCheckTimer;

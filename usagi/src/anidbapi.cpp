@@ -4182,7 +4182,7 @@ void AniDBApi::downloadAnimeTitles()
 {
 	LOG("Downloading anime titles from AniDB...");
 	
-	QNetworkRequest request{QUrl("http://anidb.net/api/anime-titles.dat.gz")};
+	QNetworkRequest request{QUrl("https://anidb.net/api/anime-titles.dat.gz")};
 	request.setHeader(QNetworkRequest::UserAgentHeader, QString("Usagi/%1").arg(clientver));
 	
 	networkManager->get(request);
@@ -4192,7 +4192,7 @@ void AniDBApi::onAnimeTitlesDownloaded(QNetworkReply *reply)
 {
 	// Check if this reply is for the anime titles download
 	QUrl requestUrl = reply->request().url();
-	if(requestUrl.toString() != "http://anidb.net/api/anime-titles.dat.gz")
+	if(requestUrl.toString() != "https://anidb.net/api/anime-titles.dat.gz")
 	{
 		// This reply is for a different request, ignore it
 		reply->deleteLater();
@@ -4285,13 +4285,167 @@ void AniDBApi::onAnimeTitlesDownloaded(QNetworkReply *reply)
 	LOG(QString("Decompressed to %1 bytes").arg(decompressedData.size()));
 	
 	Logger::log("[AniDB Anime Titles] Starting to parse and store titles", __FILE__, __LINE__);
-	parseAndStoreAnimeTitles(decompressedData);
-	Logger::log("[AniDB Anime Titles] Finished parsing and storing titles", __FILE__, __LINE__);
-	
-	// Update last download timestamp
+	startAsyncAnimeTitlesParse(decompressedData);
+}
+
+void AniDBApi::startAsyncAnimeTitlesParse(const QByteArray &data)
+{
+	if(data.isEmpty())
+	{
+		LOG("No data to parse for anime titles");
+		return;
+	}
+	if(m_animeTitlesParsing)
+	{
+		LOG("Anime titles parse already in progress; ignoring new data");
+		return;
+	}
+
+	Logger::log("[AniDB Anime Titles] Starting chunked parse of anime titles data (" + QString::number(data.size()) + " bytes)", __FILE__, __LINE__);
+
+	// Build the new titles in a staging table using short, per-chunk transactions
+	// so the main event loop stays responsive and other code can still use
+	// transactions. The old anime_titles table stays intact until the final swap.
+	QSqlQuery setupQuery(db);
+	if(!setupQuery.exec("DROP TABLE IF EXISTS `anime_titles_staging`") ||
+	   !setupQuery.exec("CREATE TABLE `anime_titles_staging`(`aid` INTEGER, `type` INTEGER, `language` TEXT, `title` TEXT, PRIMARY KEY(`aid`, `type`, `language`, `title`))"))
+	{
+		LOG(QString("Failed to create anime titles staging table: %1").arg(setupQuery.lastError().text()));
+		return;
+	}
+
+	m_animeTitlesPendingData = data;
+	m_animeTitlesParsePos = 0;
+	m_animeTitlesParsedCount = 0;
+	m_animeTitlesParsing = true;
+
+	QTimer::singleShot(0, this, &AniDBApi::processAnimeTitlesParseChunk);
+}
+
+void AniDBApi::processAnimeTitlesParseChunk()
+{
+	if(!m_animeTitlesParsing)
+	{
+		return;
+	}
+
+	const int total = m_animeTitlesPendingData.size();
+	QElapsedTimer timer;
+	timer.start();
+
+	if(!db.transaction())
+	{
+		LOG(QString("Failed to start anime titles staging transaction: %1").arg(db.lastError().text()));
+		m_animeTitlesParsing = false;
+		m_animeTitlesPendingData.clear();
+		QSqlQuery dropQuery(db);
+		dropQuery.exec("DROP TABLE IF EXISTS `anime_titles_staging`");
+		return;
+	}
+
+	QSqlQuery query(db);
+	query.prepare("INSERT OR IGNORE INTO `anime_titles_staging` (`aid`, `type`, `language`, `title`) VALUES (?, ?, ?, ?)");
+
+	while(m_animeTitlesParsePos < total)
+	{
+		int nl = m_animeTitlesPendingData.indexOf('\n', m_animeTitlesParsePos);
+		int lineEnd = (nl == -1) ? total : nl;
+		QByteArray lineBytes = m_animeTitlesPendingData.mid(m_animeTitlesParsePos, lineEnd - m_animeTitlesParsePos);
+		m_animeTitlesParsePos = (nl == -1) ? total : nl + 1;
+
+		QString line = QString::fromUtf8(lineBytes);
+		if(!line.startsWith('#') && !line.trimmed().isEmpty())
+		{
+			// Format: aid|type|language|title
+			// Split only on the first 3 pipes to preserve any '|' characters in the title
+			int firstPipe = line.indexOf('|');
+			int secondPipe = (firstPipe == -1) ? -1 : line.indexOf('|', firstPipe + 1);
+			int thirdPipe = (secondPipe == -1) ? -1 : line.indexOf('|', secondPipe + 1);
+			if(firstPipe != -1 && secondPipe != -1 && thirdPipe != -1)
+			{
+				QString aid = line.mid(0, firstPipe).trimmed();
+				QString type = line.mid(firstPipe + 1, secondPipe - firstPipe - 1).trimmed();
+				QString language = line.mid(secondPipe + 1, thirdPipe - secondPipe - 1).trimmed();
+				QString title = line.mid(thirdPipe + 1).trimmed();
+				if(!aid.isEmpty() && !type.isEmpty() && !language.isEmpty())
+				{
+					query.addBindValue(aid);
+					query.addBindValue(type);
+					query.addBindValue(language);
+					query.addBindValue(title);
+					query.exec();
+					m_animeTitlesParsedCount++;
+				}
+			}
+		}
+
+		if(timer.elapsed() >= 20)
+		{
+			break;
+		}
+	}
+
+	if(!db.commit())
+	{
+		LOG(QString("Failed to commit anime titles staging chunk: %1").arg(db.lastError().text()));
+		db.rollback();
+		m_animeTitlesParsing = false;
+		m_animeTitlesPendingData.clear();
+		QSqlQuery dropQuery(db);
+		dropQuery.exec("DROP TABLE IF EXISTS `anime_titles_staging`");
+		return;
+	}
+
+	if(m_animeTitlesParsePos < total)
+	{
+		QTimer::singleShot(0, this, &AniDBApi::processAnimeTitlesParseChunk);
+		return;
+	}
+
+	// Atomically replace the old table with the fully parsed staging table.
+	Logger::log("[AniDB Anime Titles] Swapping staging table with " + QString::number(m_animeTitlesParsedCount) + " titles", __FILE__, __LINE__);
+	if(!db.transaction())
+	{
+		LOG(QString("Failed to start anime titles swap transaction: %1").arg(db.lastError().text()));
+		m_animeTitlesParsing = false;
+		m_animeTitlesPendingData.clear();
+		QSqlQuery dropQuery(db);
+		dropQuery.exec("DROP TABLE IF EXISTS `anime_titles_staging`");
+		return;
+	}
+	QSqlQuery swapQuery(db);
+	bool swapOk = swapQuery.exec("DROP TABLE IF EXISTS `anime_titles`") &&
+	              swapQuery.exec("ALTER TABLE `anime_titles_staging` RENAME TO `anime_titles`") &&
+	              swapQuery.exec("CREATE INDEX IF NOT EXISTS `idx_anime_titles_aid_type` ON `anime_titles`(`aid`, `type`)");
+	if(swapOk)
+	{
+		swapOk = db.commit();
+	}
+	else
+	{
+		LOG(QString("Failed to swap anime titles staging table: %1").arg(swapQuery.lastError().text()));
+		db.rollback();
+	}
+	if(!swapOk)
+	{
+		LOG(QString("Failed to commit anime titles swap: %1").arg(db.lastError().text()));
+		m_animeTitlesParsing = false;
+		m_animeTitlesPendingData.clear();
+		return;
+	}
+
+	Logger::log("[AniDB Anime Titles] Parsed and stored " + QString::number(m_animeTitlesParsedCount) + " anime titles successfully", __FILE__, __LINE__);
+
+	m_animeTitlesParsing = false;
+	m_animeTitlesPendingData.clear();
+	m_animeTitlesParsePos = 0;
+	m_animeTitlesParsedCount = 0;
+
+	// Update last download timestamp only after a successful store
 	lastAnimeTitlesUpdate = QDateTime::currentDateTime();
 	saveSetting("last_anime_titles_update", QString::number(lastAnimeTitlesUpdate.toSecsSinceEpoch()));
-	
+
+	Logger::log("[AniDB Anime Titles] Finished parsing and storing titles", __FILE__, __LINE__);
 	LOG(QString("Anime titles updated successfully at %1").arg(lastAnimeTitlesUpdate.toString()));
 }
 
