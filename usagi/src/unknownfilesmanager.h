@@ -96,6 +96,7 @@ public:
      * @param enable True to enable updates, false to disable
      */
     void setUpdatesEnabled(bool enable);
+    void setBulkInsert(bool enable);
     
     /**
      * @brief Remove file at given filepath from the unknown files list

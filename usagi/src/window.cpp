@@ -540,17 +540,22 @@ Window::Window()
     topSplitter->setStretchFactor(0, 3);  // Hashes table gets more space
     topSplitter->setStretchFactor(1, 1);  // Unknown files gets less space
     
-    // Make splitter handle more visible
+    // Make splitter handle more visible. Apply the style to the handle widget
+    // itself instead of the splitter: a stylesheet on the splitter propagates
+    // to every descendant, so creating thousands of unknown-file cell widgets
+    // later incurs per-widget stylesheet polishing.
     topSplitter->setHandleWidth(6);
-    topSplitter->setStyleSheet(
-        "QSplitter::handle {"
-        "    background-color: palette(mid);"
-        "    border: 1px solid palette(dark);"
-        "}"
-        "QSplitter::handle:hover {"
-        "    background-color: palette(light);"
-        "}"
-    );
+    if (QWidget *splitterHandle = topSplitter->handle(1)) {
+        splitterHandle->setStyleSheet(
+            "QSplitterHandle {"
+            "    background-color: palette(mid);"
+            "    border: 1px solid palette(dark);"
+            "}"
+            "QSplitterHandle:hover {"
+            "    background-color: palette(light);"
+            "}"
+        );
+    }
     
     // Create collapse button for thread progress bars
     QPushButton *collapseThreadProgressButton = new QPushButton("▼");
@@ -2306,9 +2311,10 @@ void Window::onUnboundFilesLoadingFinished(const QList<LocalFileInfo> &files)
     m_pendingUnboundUiLoaded = 0;
     if (!m_unboundUiChunkActive) {
         m_unboundUiChunkActive = true;
-        // Keep table updates disabled across all chunks; re-enabling per chunk
-        // forced repeated layout/paint of all cell widgets (O(n^2)).
+        // Keep table updates and view layout disabled across all chunks;
+        // re-enabling per chunk forced repeated O(n) layout of all cell widgets.
         unknownFilesManager->setUpdatesEnabled(false);
+        unknownFilesManager->setBulkInsert(true);
         QTimer::singleShot(0, this, &Window::processPendingUnboundFilesChunk);
     }
 }
@@ -2317,6 +2323,7 @@ void Window::processPendingUnboundFilesChunk()
 {
     if (!unknownFilesManager || m_pendingUnboundUiIndex >= m_pendingUnboundUiFiles.size()) {
         if (unknownFilesManager) {
+            unknownFilesManager->setBulkInsert(false);
             unknownFilesManager->setUpdatesEnabled(true);
         }
         if (!m_pendingUnboundUiFiles.isEmpty()) {
@@ -2329,15 +2336,28 @@ void Window::processPendingUnboundFilesChunk()
         return;
     }
 
-    const int end = qMin(m_pendingUnboundUiIndex + 150,
-                         static_cast<int>(m_pendingUnboundUiFiles.size()));
+    const int maxEnd = qMin(m_pendingUnboundUiIndex + 150,
+                            static_cast<int>(m_pendingUnboundUiFiles.size()));
+    int end = m_pendingUnboundUiIndex;
     {
         const MainThreadPhaseGuard phaseGuard("Window::onUnboundFilesLoadingFinished chunk");
-        for (int i = m_pendingUnboundUiIndex; i < end; ++i) {
+        QElapsedTimer chunkTimer;
+        chunkTimer.start();
+        for (int i = m_pendingUnboundUiIndex; i < maxEnd; ++i) {
             const LocalFileInfo& fileInfo = m_pendingUnboundUiFiles[i];
             unknownFilesManager->insertFile(fileInfo.filename(), fileInfo.filepath(),
                                             fileInfo.hash(), fileInfo.size(), false);
             m_pendingUnboundUiLoaded++;
+            end = i + 1;
+            // Keep each chunk responsive even if individual row creation slows down.
+            if (chunkTimer.elapsed() >= 80 && end < maxEnd) {
+                break;
+            }
+        }
+        const qint64 chunkElapsed = chunkTimer.elapsed();
+        if (chunkElapsed > 200) {
+            LOG(QString("Unbound UI chunk rows=%1..%2 elapsed=%3 ms")
+                .arg(m_pendingUnboundUiIndex).arg(end - 1).arg(chunkElapsed));
         }
     }
     m_pendingUnboundUiIndex = end;
@@ -2345,6 +2365,7 @@ void Window::processPendingUnboundFilesChunk()
     if (m_pendingUnboundUiIndex < m_pendingUnboundUiFiles.size()) {
         QTimer::singleShot(0, this, &Window::processPendingUnboundFilesChunk);
     } else {
+        unknownFilesManager->setBulkInsert(false);
         unknownFilesManager->setUpdatesEnabled(true);
         LOG(QString("Successfully added %1 unbound files to UI").arg(m_pendingUnboundUiLoaded));
         m_pendingUnboundUiFiles.clear();
@@ -2579,6 +2600,34 @@ unknown_files_::unknown_files_(QWidget *parent) : QTableWidget(parent)
     
     // Set context menu policy
     setContextMenuPolicy(Qt::DefaultContextMenu);
+}
+
+void unknown_files_::setBulkInsert(bool enabled)
+{
+    if (m_bulkInsert == enabled) {
+        return;
+    }
+    m_bulkInsert = enabled;
+    if (!enabled) {
+        // Perform a single layout pass once the whole batch has been inserted.
+        doItemsLayout();
+    }
+}
+
+void unknown_files_::doItemsLayout()
+{
+    if (m_bulkInsert) {
+        return;
+    }
+    QTableWidget::doItemsLayout();
+}
+
+QRect unknown_files_::visualRect(const QModelIndex &index) const
+{
+    if (m_bulkInsert) {
+        return QRect();
+    }
+    return QTableWidget::visualRect(index);
 }
 
 void unknown_files_::mouseDoubleClickEvent(QMouseEvent *event)

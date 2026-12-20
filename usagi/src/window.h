@@ -102,6 +102,11 @@ class unknown_files_ : public QTableWidget
 public:
     unknown_files_(QWidget *parent = nullptr);
     bool event(QEvent *e) override;
+
+    // Defer expensive per-row view layout while inserting many rows in chunks.
+    void setBulkInsert(bool enabled);
+    void doItemsLayout() override;
+    QRect visualRect(const QModelIndex &index) const override;
     
 protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
@@ -114,6 +119,8 @@ private slots:
 private:
     // Helper method to check file existence and auto-remove if missing
     bool checkFileExistsOrRemove(int row, const QString& filePath, Window* window);
+
+    bool m_bulkInsert = false;
 };
 
 // Worker thread for loading mylist anime IDs

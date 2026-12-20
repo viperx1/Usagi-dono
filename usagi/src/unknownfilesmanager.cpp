@@ -76,6 +76,11 @@ void UnknownFilesManager::setUpdatesEnabled(bool enable)
     m_tableWidget->setUpdatesEnabled(enable);
 }
 
+void UnknownFilesManager::setBulkInsert(bool enable)
+{
+    m_tableWidget->setBulkInsert(enable);
+}
+
 int UnknownFilesManager::findRowByFilepath(const QString& filepath) const
 {
     for(int i = 0; i < m_tableWidget->rowCount(); ++i) {
