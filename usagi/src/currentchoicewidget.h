@@ -69,6 +69,8 @@ private slots:
     void onRunNowClicked();
     void onPauseClicked();
     void onResetWeightsClicked();
+    void onRemoveGroupPreferenceClicked();
+    void onClearGroupPreferencesClicked();
     void onQueueItemClicked(QTreeWidgetItem *item, int column);
     void onHistoryItemClicked(QTreeWidgetItem *item, int column);
     void onHistoryFilterChanged();
@@ -78,6 +80,7 @@ private:
     void setupHeaderBar(QVBoxLayout *targetLayout);
     void setupAvsBGroupBox();
     void setupWeightsGroupBox();
+    void setupGroupPreferencesGroupBox();
     void setupQueueGroupBox();
     void setupHistoryGroupBox();
 
@@ -87,6 +90,7 @@ private:
     void populateAvsBSingleConfirmation(const DeletionCandidate &candidate,
                                         const QString &promptReason);
     void populateWeights();
+    void populateGroupPreferences();
     void populateQueue();
     void populateHistory();
     void clearAvsB();
@@ -151,6 +155,14 @@ private:
     QLabel *m_choicesCountLabel;
     QTreeWidget *m_weightsTree;
     QPushButton *m_resetWeightsButton;
+
+    // ── Group Preferences ──
+    QGroupBox *m_groupPrefsGroupBox;
+    QLabel *m_groupPrefsSummaryLabel;
+    QTreeWidget *m_groupEdgeTree;
+    QTreeWidget *m_groupRankingTree;
+    QPushButton *m_removeGroupPrefButton;
+    QPushButton *m_clearGroupPrefsButton;
 
     // ── Queue ──
     QGroupBox *m_queueGroupBox;

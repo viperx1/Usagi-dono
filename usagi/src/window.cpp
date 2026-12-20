@@ -1254,9 +1254,14 @@ Window::Window()
         }
     });
     
-    // Refresh Current Choice tab when queue changes
+    // Refresh Current Choice tab when queue changes or the tab is opened
     connect(deletionQueue, &DeletionQueue::queueRebuilt, this, [this]() {
         if (currentChoiceWidget) currentChoiceWidget->refresh();
+    });
+    connect(tabwidget, &QTabWidget::currentChanged, this, [this](int index) {
+        if (currentChoiceWidget && tabwidget->widget(index) == pageCurrentChoiceParent) {
+            currentChoiceWidget->refresh();
+        }
     });
     
     // Wire tray icon ❗ to deletion queue choice needed

@@ -188,6 +188,92 @@ QList<QPair<int, int>> GroupPreferenceManager::allPreferences() const
     return loadEdges();
 }
 
+bool GroupPreferenceManager::removePreference(int higherGid, int lowerGid)
+{
+    if (higherGid <= 0 || lowerGid <= 0) {
+        return false;
+    }
+    QList<QPair<int, int>> edges = loadEdges();
+    const int removed = edges.removeAll(qMakePair(higherGid, lowerGid));
+    if (removed <= 0) {
+        return false;
+    }
+    saveEdges(edges);
+    LOG(QString("GroupPreferenceManager: removed %1 > %2")
+        .arg(higherGid).arg(lowerGid));
+    return true;
+}
+
+int GroupPreferenceManager::removePreferencesForGroup(int gid)
+{
+    if (gid <= 0) {
+        return 0;
+    }
+    QList<QPair<int, int>> edges = loadEdges();
+    const int before = edges.size();
+    for (int i = edges.size() - 1; i >= 0; --i) {
+        if (edges[i].first == gid || edges[i].second == gid) {
+            edges.removeAt(i);
+        }
+    }
+    const int removed = before - edges.size();
+    if (removed > 0) {
+        saveEdges(edges);
+        LOG(QString("GroupPreferenceManager: removed %1 preference(s) for group %2")
+            .arg(removed).arg(gid));
+    }
+    return removed;
+}
+
+QMap<int, int> GroupPreferenceManager::rankLevels() const
+{
+    const QList<QPair<int, int>> edges = loadEdges();
+    QMap<int, int> levels;
+    QHash<int, QList<int>> lowerOf;
+    QHash<int, int> indegree;
+
+    for (const auto &edge : edges) {
+        const int higher = edge.first;
+        const int lower = edge.second;
+        if (higher <= 0 || lower <= 0 || higher == lower) {
+            continue;
+        }
+        lowerOf[higher].append(lower);
+        indegree[lower] += 1;
+        if (!levels.contains(higher)) levels.insert(higher, 1);
+        if (!levels.contains(lower)) levels.insert(lower, 1);
+    }
+
+    // Kahn's algorithm over the preference DAG. Edge direction is
+    // higher -> lower, so sources (no higher group) are rank 1 and each
+    // lower group sits one level below its highest-ranked superior.
+    QList<int> queue;
+    for (auto it = levels.constBegin(); it != levels.constEnd(); ++it) {
+        if (indegree.value(it.key(), 0) == 0) {
+            queue.append(it.key());
+        }
+    }
+    int processed = 0;
+    while (!queue.isEmpty()) {
+        const int higher = queue.takeFirst();
+        ++processed;
+        const int higherLevel = levels.value(higher, 1);
+        for (int lower : lowerOf.value(higher)) {
+            levels[lower] = qMax(levels.value(lower, 1), higherLevel + 1);
+            const int remaining = indegree.value(lower, 0) - 1;
+            indegree[lower] = remaining;
+            if (remaining == 0) {
+                queue.append(lower);
+            }
+        }
+    }
+
+    // Defensive fallback for corrupt/cyclic data: keep unresolved nodes at
+    // level 1 rather than failing to display them.
+    Q_UNUSED(processed);
+    return levels;
+}
+
 void GroupPreferenceManager::clearPreferences()
 {
     QSqlDatabase db = QSqlDatabase::database();

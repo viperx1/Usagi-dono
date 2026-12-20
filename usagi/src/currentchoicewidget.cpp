@@ -15,6 +15,8 @@
 #include <QFrame>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QHash>
+#include <algorithm>
 #include <cmath>
 
 // ---------------------------------------------------------------------------
@@ -44,6 +46,7 @@ CurrentChoiceWidget::CurrentChoiceWidget(DeletionQueue &queue,
 void CurrentChoiceWidget::refresh()
 {
     populateWeights();
+    populateGroupPreferences();
     populateQueue();
     populateHistory();
 
@@ -102,6 +105,9 @@ void CurrentChoiceWidget::setupUI()
     topRow->addWidget(m_avsbGroupBox, 3);
     topRow->addWidget(m_weightsGroupBox, 1);
     mainLayout->addLayout(topRow);
+
+    setupGroupPreferencesGroupBox();
+    mainLayout->addWidget(m_groupPrefsGroupBox);
 
     setupQueueGroupBox();
     mainLayout->addWidget(m_queueGroupBox);
@@ -217,6 +223,78 @@ void CurrentChoiceWidget::setupWeightsGroupBox()
     m_resetWeightsButton = new QPushButton(QString::fromUtf8("Reset weights \u26A0"));  // ⚠
     connect(m_resetWeightsButton, &QPushButton::clicked, this, &CurrentChoiceWidget::onResetWeightsClicked);
     lay->addWidget(m_resetWeightsButton);
+}
+
+void CurrentChoiceWidget::setupGroupPreferencesGroupBox()
+{
+    m_groupPrefsGroupBox = new QGroupBox("Group Preferences");
+    QVBoxLayout *lay = new QVBoxLayout(m_groupPrefsGroupBox);
+
+    m_groupPrefsSummaryLabel = new QLabel("No group preferences recorded.");
+    m_groupPrefsSummaryLabel->setStyleSheet("color: #888;");
+    lay->addWidget(m_groupPrefsSummaryLabel);
+
+    QHBoxLayout *treesRow = new QHBoxLayout;
+
+    // Direct pairwise preferences (editable).
+    QVBoxLayout *edgeCol = new QVBoxLayout;
+    edgeCol->addWidget(new QLabel("Direct preferences"));
+    m_groupEdgeTree = new QTreeWidget;
+    m_groupEdgeTree->setHeaderLabels({"Higher", "Lower"});
+    m_groupEdgeTree->setColumnCount(2);
+    m_groupEdgeTree->setRootIsDecorated(false);
+    m_groupEdgeTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_groupEdgeTree->header()->setStretchLastSection(true);
+    m_groupEdgeTree->setMinimumHeight(120);
+    edgeCol->addWidget(m_groupEdgeTree);
+    treesRow->addLayout(edgeCol, 1);
+
+    // Transitive resolved ranking (read-only).
+    QVBoxLayout *rankCol = new QVBoxLayout;
+    rankCol->addWidget(new QLabel("Resolved ranking (highest first)"));
+    m_groupRankingTree = new QTreeWidget;
+    m_groupRankingTree->setHeaderLabels({"Rank", "Group"});
+    m_groupRankingTree->setColumnCount(2);
+    m_groupRankingTree->setRootIsDecorated(false);
+    m_groupRankingTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_groupRankingTree->header()->setStretchLastSection(true);
+    m_groupRankingTree->setMinimumHeight(120);
+    rankCol->addWidget(m_groupRankingTree);
+    treesRow->addLayout(rankCol, 1);
+
+    lay->addLayout(treesRow);
+
+    // Only one tree has a selection at a time, so Remove selected is unambiguous.
+    connect(m_groupEdgeTree, &QTreeWidget::itemSelectionChanged, this, [this]() {
+        if (!m_groupEdgeTree->selectedItems().isEmpty()) {
+            m_groupRankingTree->clearSelection();
+        }
+        m_removeGroupPrefButton->setEnabled(
+            !m_groupEdgeTree->selectedItems().isEmpty()
+            || !m_groupRankingTree->selectedItems().isEmpty());
+    });
+    connect(m_groupRankingTree, &QTreeWidget::itemSelectionChanged, this, [this]() {
+        if (!m_groupRankingTree->selectedItems().isEmpty()) {
+            m_groupEdgeTree->clearSelection();
+        }
+        m_removeGroupPrefButton->setEnabled(
+            !m_groupEdgeTree->selectedItems().isEmpty()
+            || !m_groupRankingTree->selectedItems().isEmpty());
+    });
+
+    QHBoxLayout *btnRow = new QHBoxLayout;
+    m_removeGroupPrefButton = new QPushButton("Remove selected");
+    m_removeGroupPrefButton->setEnabled(false);
+    connect(m_removeGroupPrefButton, &QPushButton::clicked,
+            this, &CurrentChoiceWidget::onRemoveGroupPreferenceClicked);
+    m_clearGroupPrefsButton = new QPushButton("Clear all group preferences");
+    connect(m_clearGroupPrefsButton, &QPushButton::clicked,
+            this, &CurrentChoiceWidget::onClearGroupPreferencesClicked);
+    btnRow->addStretch();
+    btnRow->addWidget(m_removeGroupPrefButton);
+    btnRow->addWidget(m_clearGroupPrefsButton);
+    btnRow->addStretch();
+    lay->addLayout(btnRow);
 }
 
 void CurrentChoiceWidget::setupQueueGroupBox()
@@ -403,6 +481,76 @@ void CurrentChoiceWidget::populateWeights()
                       : QString(barLen, QChar(0x2591));   // ░
         item->setText(2, bar);
     }
+}
+
+void CurrentChoiceWidget::populateGroupPreferences()
+{
+    m_groupEdgeTree->clear();
+    m_groupRankingTree->clear();
+    m_removeGroupPrefButton->setEnabled(false);
+
+    QHash<int, QString> names;
+    QSqlDatabase db = QSqlDatabase::database();
+    if (db.isValid() && db.isOpen()) {
+        QSqlQuery q(db);
+        if (q.exec("SELECT gid, name FROM `group`")) {
+            while (q.next()) {
+                const int gid = q.value(0).toInt();
+                const QString name = q.value(1).toString().trimmed();
+                if (gid > 0 && !name.isEmpty()) {
+                    names.insert(gid, name);
+                }
+            }
+        }
+    }
+    auto nameFor = [&names](int gid) -> QString {
+        const QString name = names.value(gid);
+        return name.isEmpty() ? QStringLiteral("Group %1").arg(gid) : name;
+    };
+
+    const GroupPreferenceManager &prefs = m_queue.groupPreferences();
+    QList<QPair<int, int>> edges = prefs.allPreferences();
+    std::sort(edges.begin(), edges.end(), [&nameFor](const QPair<int, int> &a,
+                                                     const QPair<int, int> &b) {
+        const QString aHigh = nameFor(a.first);
+        const QString bHigh = nameFor(b.first);
+        if (aHigh != bHigh) return aHigh < bHigh;
+        return nameFor(a.second) < nameFor(b.second);
+    });
+    for (const auto &edge : edges) {
+        QTreeWidgetItem *item = new QTreeWidgetItem(m_groupEdgeTree);
+        item->setText(0, nameFor(edge.first));
+        item->setText(1, nameFor(edge.second));
+        item->setData(0, Qt::UserRole, edge.first);
+        item->setData(1, Qt::UserRole, edge.second);
+        item->setToolTip(0, QString("gid %1").arg(edge.first));
+        item->setToolTip(1, QString("gid %1").arg(edge.second));
+    }
+
+    const QMap<int, int> levels = prefs.rankLevels();
+    QList<int> rankedGids = levels.keys();
+    std::sort(rankedGids.begin(), rankedGids.end(), [&levels, &nameFor](int a, int b) {
+        const int levelA = levels.value(a, 1);
+        const int levelB = levels.value(b, 1);
+        if (levelA != levelB) return levelA < levelB;
+        return nameFor(a) < nameFor(b);
+    });
+    for (int gid : rankedGids) {
+        QTreeWidgetItem *item = new QTreeWidgetItem(m_groupRankingTree);
+        item->setText(0, QString::number(levels.value(gid, 1)));
+        item->setText(1, nameFor(gid));
+        item->setData(0, Qt::UserRole, gid);
+        item->setToolTip(1, QString("gid %1").arg(gid));
+    }
+
+    if (edges.isEmpty()) {
+        m_groupPrefsSummaryLabel->setText("No group preferences recorded.");
+    } else {
+        m_groupPrefsSummaryLabel->setText(
+            QString("%1 direct preference(s), %2 ranked group(s)")
+                .arg(edges.size()).arg(levels.size()));
+    }
+    m_clearGroupPrefsButton->setEnabled(!edges.isEmpty());
 }
 
 void CurrentChoiceWidget::populateQueue()
@@ -811,6 +959,60 @@ void CurrentChoiceWidget::onResetWeightsClicked()
 
     m_learner.resetAllWeights();
     refresh();
+}
+
+void CurrentChoiceWidget::onRemoveGroupPreferenceClicked()
+{
+    GroupPreferenceManager &prefs = m_queue.groupPreferences();
+
+    const QList<QTreeWidgetItem *> edgeSel = m_groupEdgeTree->selectedItems();
+    if (!edgeSel.isEmpty()) {
+        QTreeWidgetItem *item = edgeSel.first();
+        const int higherGid = item->data(0, Qt::UserRole).toInt();
+        const int lowerGid = item->data(1, Qt::UserRole).toInt();
+        if (prefs.removePreference(higherGid, lowerGid)) {
+            m_queue.scheduleRebuild();
+            populateGroupPreferences();
+        }
+        return;
+    }
+
+    const QList<QTreeWidgetItem *> rankSel = m_groupRankingTree->selectedItems();
+    if (!rankSel.isEmpty()) {
+        QTreeWidgetItem *item = rankSel.first();
+        const int gid = item->data(0, Qt::UserRole).toInt();
+        const QString label = item->text(1);
+        const auto reply = QMessageBox::question(
+            this, "Remove Group Preferences",
+            QString("Remove all group preferences involving %1?").arg(label),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
+            return;
+        }
+        if (prefs.removePreferencesForGroup(gid) > 0) {
+            m_queue.scheduleRebuild();
+            populateGroupPreferences();
+        }
+    }
+}
+
+void CurrentChoiceWidget::onClearGroupPreferencesClicked()
+{
+    GroupPreferenceManager &prefs = m_queue.groupPreferences();
+    if (prefs.allPreferences().isEmpty()) {
+        return;
+    }
+    const auto reply = QMessageBox::question(
+        this, "Clear Group Preferences",
+        "Remove all recorded group preferences?\n"
+        "This cannot be undone. Learned factor weights are not affected.",
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (reply != QMessageBox::Yes) {
+        return;
+    }
+    prefs.clearPreferences();
+    m_queue.scheduleRebuild();
+    populateGroupPreferences();
 }
 
 void CurrentChoiceWidget::onQueueItemClicked(QTreeWidgetItem *item, int /*column*/)

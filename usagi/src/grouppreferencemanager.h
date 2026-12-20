@@ -2,6 +2,7 @@
 #define GROUPPREFERENCEMANAGER_H
 
 #include <QList>
+#include <QMap>
 #include <QPair>
 #include <QString>
 
@@ -32,6 +33,17 @@ public:
 
     /// All recorded direct preference edges.
     QList<QPair<int, int>> allPreferences() const;
+
+    /// Remove one direct preference edge. Returns true if it existed.
+    bool removePreference(int higherGid, int lowerGid);
+
+    /// Remove all direct preference edges involving gid.
+    /// Returns the number of edges removed.
+    int removePreferencesForGroup(int gid);
+
+    /// Resolved ranking levels: gid -> level (1 = highest).
+    /// Groups with no higher-ranked group are level 1; ties share a level.
+    QMap<int, int> rankLevels() const;
 
     /// Remove all recorded group preferences.
     void clearPreferences();

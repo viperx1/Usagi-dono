@@ -96,6 +96,10 @@ public:
     /// Process an A vs B user choice for the given target.
     void recordChoice(int keptLid, int deletedLid, const QString &target);
 
+    /// Explicit pairwise group preferences (inspectable/manageable by the UI).
+    GroupPreferenceManager &groupPreferences() { return m_groupPreferences; }
+    const GroupPreferenceManager &groupPreferences() const { return m_groupPreferences; }
+
     /// Debounce interval in milliseconds for scheduleRebuild().
     static constexpr int DEBOUNCE_MS = 500;
 

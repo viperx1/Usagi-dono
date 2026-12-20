@@ -43,6 +43,7 @@ private slots:
     void testResetAllWeights();
     void testMinFactorDifferenceIgnored();
     void testGroupPreferenceRanking();
+    void testGroupPreferenceRankingLevelsAndRemoval();
 
     // DeletionHistoryManager tests
     void testRecordAndQueryHistory();
@@ -465,6 +466,39 @@ void TestDeletionCandidateDisplay::testGroupPreferenceRanking()
 
     prefs.clearPreferences();
     QVERIFY(!prefs.hasPreference(10, 20));
+}
+
+void TestDeletionCandidateDisplay::testGroupPreferenceRankingLevelsAndRemoval()
+{
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+
+    QVERIFY(prefs.recordPreference(10, 20)); // 10 > 20 > 30
+    QVERIFY(prefs.recordPreference(20, 30));
+    QVERIFY(prefs.recordPreference(10, 40)); // 10 > 40 (tied level with 20)
+    QVERIFY(prefs.recordPreference(50, 60)); // independent component
+
+    QMap<int, int> levels = prefs.rankLevels();
+    QCOMPARE(levels.value(10), 1);
+    QCOMPARE(levels.value(20), 2);
+    QCOMPARE(levels.value(40), 2);
+    QCOMPARE(levels.value(30), 3);
+    QCOMPARE(levels.value(50), 1);
+    QCOMPARE(levels.value(60), 2);
+
+    QVERIFY(prefs.removePreference(20, 30));
+    QVERIFY(!prefs.removePreference(20, 30));
+    levels = prefs.rankLevels();
+    QVERIFY(!levels.contains(30));
+
+    QCOMPARE(prefs.removePreferencesForGroup(50), 1);
+    levels = prefs.rankLevels();
+    QVERIFY(!levels.contains(50));
+    QVERIFY(!levels.contains(60));
+
+    prefs.clearPreferences();
+    QVERIFY(prefs.rankLevels().isEmpty());
 }
 
 // ===================================================================
