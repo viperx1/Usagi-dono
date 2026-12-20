@@ -7,6 +7,7 @@
 #include <QSqlQuery>
 #include <QSqlError>
 #include <QRegularExpression>
+#include <QDateTime>
 #include <cmath>
 
 HybridDeletionClassifier::HybridDeletionClassifier(
@@ -53,6 +54,9 @@ void HybridDeletionClassifier::refreshCaches() const
     m_episodeAlternatives.clear();
     m_watchDistanceRows.clear();
     m_watchAverageBySession.clear();
+    m_watchedAtByEid.clear();
+    m_viewDateByEid.clear();
+    m_lastWatchedByAid.clear();
     m_bulkCacheValid = true;
 
     QSqlDatabase db = QSqlDatabase::database();
@@ -90,6 +94,53 @@ void HybridDeletionClassifier::refreshCaches() const
             const int episode = parseEpisodeNumber(posQ.value(1).toString());
             if (aid > 0 && episode > 0) {
                 m_watchDistanceRows.append(qMakePair(aid, episode));
+            }
+        }
+    }
+
+    // Preload episode-level watch timestamps. The local watched_episodes
+    // timestamp takes precedence; an episode's max viewdate is the fallback
+    // when no local timestamp exists.
+    QSqlQuery watchedQ(db);
+    if (watchedQ.exec("SELECT eid, MAX(watched_at) FROM watched_episodes "
+                      "WHERE eid > 0 AND watched_at > 0 GROUP BY eid")) {
+        while (watchedQ.next()) {
+            const int eid = watchedQ.value(0).toInt();
+            const qint64 timestamp = watchedQ.value(1).toLongLong();
+            if (eid > 0 && timestamp > 0) {
+                m_watchedAtByEid.insert(eid, timestamp);
+            }
+        }
+    }
+
+    QSqlQuery viewQ(db);
+    if (viewQ.exec("SELECT eid, MAX(COALESCE(viewdate, 0)) FROM mylist "
+                   "WHERE aid > 0 AND eid > 0 GROUP BY eid")) {
+        while (viewQ.next()) {
+            const int eid = viewQ.value(0).toInt();
+            const qint64 timestamp = viewQ.value(1).toLongLong();
+            if (eid > 0 && timestamp > 0) {
+                m_viewDateByEid.insert(eid, timestamp);
+            }
+        }
+    }
+
+    // Preload an anime-level fallback timestamp (latest activity across the
+    // whole anime) for episodes that have no episode-level timestamp.
+    QSqlQuery animeQ(db);
+    if (animeQ.exec("SELECT m.aid, "
+                    "MAX(COALESCE(NULLIF(we.watched_at, 0), "
+                    "             NULLIF(m.viewdate, 0), "
+                    "             NULLIF(m.last_played, 0), 0)) "
+                    "FROM mylist m "
+                    "LEFT JOIN watched_episodes we ON we.eid = m.eid "
+                    "WHERE m.aid > 0 "
+                    "GROUP BY m.aid")) {
+        while (animeQ.next()) {
+            const int aid = animeQ.value(0).toInt();
+            const qint64 timestamp = animeQ.value(1).toLongLong();
+            if (aid > 0 && timestamp > 0) {
+                m_lastWatchedByAid.insert(aid, timestamp);
             }
         }
     }
@@ -226,6 +277,8 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
         DeletionCandidate t3 = classifyTier3(
             lid,
             computeStorageCost(fileSize),
+            c.aid,
+            c.eid,
             computeWatchDistanceInfo(c.aid, epno));
         return attachMeta(t3);
     }
@@ -307,7 +360,29 @@ double HybridDeletionClassifier::computeStorageCost(qint64 fileSize) const
     return qBound(0.0, 1.0 - normalizedSize, 1.0);
 }
 
-QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost) const
+double HybridDeletionClassifier::computeWatchRecency(int aid, int eid) const
+{
+    qint64 timestamp = 0;
+    if (eid > 0) {
+        timestamp = m_watchedAtByEid.value(eid, 0);
+        if (timestamp <= 0) {
+            timestamp = m_viewDateByEid.value(eid, 0);
+        }
+    }
+    if (timestamp <= 0 && aid > 0) {
+        timestamp = m_lastWatchedByAid.value(aid, 0);
+    }
+    if (timestamp <= 0) {
+        return NEUTRAL_FACTOR_VALUE;
+    }
+
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const double daysSince = qMax(0.0, static_cast<double>(now - timestamp) / 86400.0);
+    return qBound(0.0, std::exp(-daysSince / WATCH_RECENCY_TIME_CONSTANT_DAYS), 1.0);
+}
+
+QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost,
+                                                              int aid, int eid) const
 {
     QMap<QString, double> factors;
 
@@ -315,8 +390,9 @@ QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost)
     // (cheaper to keep); 0.5 when size is unknown.
     factors["storage_cost"] = qBound(0.0, storageCost, 1.0);
 
-    // watch_recency: placeholder 0.5 (full implementation needs watch timestamps)
-    factors["watch_recency"] = 0.5;
+    // watch_recency: exponential decay with a 30-day time constant, higher =
+    // watched more recently; 0.5 when no timestamp is known.
+    factors["watch_recency"] = computeWatchRecency(aid, eid);
 
     // view_percentage: default 0.5 for no-session anime (Q5/Q11)
     factors["view_percentage"] = 0.5;
@@ -326,17 +402,23 @@ QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost)
 
 QMap<QString, double> HybridDeletionClassifier::normalizeFactors(int lid) const
 {
+    if (!m_bulkCacheValid) {
+        refreshCaches();
+    }
+
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
-    q.prepare("SELECT f.size FROM mylist m "
+    q.prepare("SELECT m.aid, m.eid, f.size FROM mylist m "
               "LEFT JOIN file f ON f.fid = m.fid "
               "WHERE m.lid = :lid");
     q.bindValue(":lid", lid);
     if (q.exec() && q.next()) {
-        const qint64 fileSize = q.value(0).toLongLong();
-        return buildFactors(computeStorageCost(fileSize));
+        const int aid = q.value(0).toInt();
+        const int eid = q.value(1).toInt();
+        const qint64 fileSize = q.value(2).toLongLong();
+        return buildFactors(computeStorageCost(fileSize), aid, eid);
     }
-    return buildFactors(NEUTRAL_FACTOR_VALUE);
+    return buildFactors(NEUTRAL_FACTOR_VALUE, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -455,12 +537,14 @@ DeletionCandidate HybridDeletionClassifier::classifyTier2(int lid, int eid,
 DeletionCandidate HybridDeletionClassifier::classifyTier3(
         int lid,
         double storageCost,
+        int aid,
+        int eid,
         const WatchDistanceInfo &watchInfo) const
 {
     DeletionCandidate c;
     c.lid = lid;
     c.tier = DeletionTier::LEARNED_PREFERENCE;
-    c.factorValues = buildFactors(storageCost);
+    c.factorValues = buildFactors(storageCost, aid, eid);
     const double learnedScore = m_learner.computeScore(c.factorValues);
     c.learnedScore = learnedScore - watchInfo.penalty;
     if (watchInfo.known) {

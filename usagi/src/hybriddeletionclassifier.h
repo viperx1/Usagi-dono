@@ -65,13 +65,16 @@ private:
     };
 
     DeletionCandidate classifyTier3(int lid, double storageCost,
+                                    int aid, int eid,
                                     const WatchDistanceInfo &watchInfo) const;
-    QMap<QString, double> buildFactors(double storageCost) const;
+    QMap<QString, double> buildFactors(double storageCost, int aid, int eid) const;
     WatchDistanceInfo computeWatchDistanceInfo(int aid, const QString &epno) const;
     double computeStorageCost(qint64 fileSize) const;
+    double computeWatchRecency(int aid, int eid) const;
 
     static constexpr double WATCH_DISTANCE_FIXED_WEIGHT = 0.5;
     static constexpr qint64 STORAGE_COST_REFERENCE_BYTES = 4LL * 1024 * 1024 * 1024;
+    static constexpr double WATCH_RECENCY_TIME_CONSTANT_DAYS = 30.0;
     static constexpr double NEUTRAL_FACTOR_VALUE = 0.5;
 
     const DeletionLockManager &m_lockManager;
@@ -82,6 +85,9 @@ private:
     mutable QHash<int, QList<EpisodeAlternative>> m_episodeAlternatives;
     mutable QList<QPair<int, int>> m_watchDistanceRows; // (aid, episode number)
     mutable QHash<int, double> m_watchAverageBySession; // sessionAid -> chain average distance
+    mutable QHash<int, qint64> m_watchedAtByEid;        // eid -> watched_episodes.watched_at
+    mutable QHash<int, qint64> m_viewDateByEid;         // eid -> max mylist.viewdate
+    mutable QHash<int, qint64> m_lastWatchedByAid;      // aid -> latest timestamp (fallback)
 };
 
 #endif // HYBRIDDELETIONCLASSIFIER_H

@@ -2013,6 +2013,46 @@ endif()
 
 add_test(NAME test_deletion_candidate_display COMMAND test_deletion_candidate_display -v2)
 
+# Test: Hybrid deletion classifier factors
+set(HYBRID_DELETION_FACTORS_TEST_SOURCES
+    test_hybrid_deletion_factors.cpp
+)
+
+set(HYBRID_DELETION_FACTORS_TEST_HEADERS
+)
+
+add_executable(test_hybrid_deletion_factors ${HYBRID_DELETION_FACTORS_TEST_SOURCES} ${HYBRID_DELETION_FACTORS_TEST_HEADERS})
+skip_automoc_for_usagi_sources(test_hybrid_deletion_factors)
+
+target_link_libraries(test_hybrid_deletion_factors PRIVATE
+    Qt6::Core
+    Qt6::Test
+    Qt6::Sql
+)
+
+target_include_directories(test_hybrid_deletion_factors PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src
+)
+
+# Windows console subsystem
+if(WIN32)
+    target_link_options(test_hybrid_deletion_factors PRIVATE
+        "-Wl,--subsystem,console"
+    )
+
+    get_target_property(qt_core_type Qt6::Core TYPE)
+    if(qt_core_type STREQUAL "STATIC_LIBRARY")
+        qt_import_plugins(test_hybrid_deletion_factors
+            INCLUDE
+                Qt::QWindowsIntegrationPlugin
+                Qt::QWindowsVistaStylePlugin
+                Qt::QSQLiteDriverPlugin
+        )
+    endif()
+endif()
+
+add_test(NAME test_hybrid_deletion_factors COMMAND test_hybrid_deletion_factors -v2)
+
 # Test: DeletionQueue debounce
 set(DELETION_QUEUE_DEBOUNCE_TEST_SOURCES
     test_deletion_queue_debounce.cpp
