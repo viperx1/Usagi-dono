@@ -33,6 +33,10 @@ private slots:
     void testStorageDensityNormalizesResolutionAndCodec();
     void testStorageDensityFallbackToSizeAndLength();
     void testStorageDensityNoPenaltyWhenUnknown();
+    void testWatchDistanceRawPenalty();
+    void testWatchDistanceNoPenaltyAboveAverageNotSaturated();
+    void testWatchDistanceChainOffsets();
+    void testWatchDistanceNoSessionNoPenalty();
 
 private:
     void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
@@ -400,6 +404,87 @@ void TestHybridDeletionFactors::testStorageDensityNoPenaltyWhenUnknown()
 
     const auto factors = classifier.normalizeFactors(1);
     QCOMPARE(factors.value("storage_cost"), 0.0);
+}
+
+void TestHybridDeletionFactors::testWatchDistanceRawPenalty()
+{
+    insertAnime(50, 12);
+    insertFile(1, 50, 501, 901, 200LL * 1024 * 1024, "/test/ep3.mkv", 3);
+    insertFile(2, 50, 502, 902, 200LL * 1024 * 1024, "/test/ep5.mkv", 5);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    sessionManager.startSession(50, 5);
+
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+    const DeletionCandidate farCand = classifier.classify(1);
+    const DeletionCandidate nearCand = classifier.classify(2);
+    // ep3 is 2 episodes from current ep5: penalty 0.05 * 2 = 0.10.
+    QVERIFY(qAbs((nearCand.learnedScore - farCand.learnedScore) - 0.10) < 0.001);
+    QVERIFY(farCand.learnedScore < nearCand.learnedScore);
+    QVERIFY(farCand.reason.contains("watch distance: 2 eps"));
+}
+
+void TestHybridDeletionFactors::testWatchDistanceNoPenaltyAboveAverageNotSaturated()
+{
+    insertAnime(51, 100);
+    insertFile(1, 51, 511, 911, 200LL * 1024 * 1024, "/test/ep1.mkv", 1);
+    insertFile(2, 51, 512, 912, 200LL * 1024 * 1024, "/test/ep20.mkv", 20);
+    insertFile(3, 51, 513, 913, 200LL * 1024 * 1024, "/test/ep80.mkv", 80);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    sessionManager.startSession(51, 81);
+
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+    const DeletionCandidate d1 = classifier.classify(1);  // distance 80
+    const DeletionCandidate d2 = classifier.classify(2);  // distance 61
+    const DeletionCandidate d3 = classifier.classify(3);  // distance 1
+    // Linear raw distance with no saturation: 19 eps apart differs by 0.95.
+    QVERIFY(qAbs((d2.learnedScore - d1.learnedScore) - 0.05 * 19.0) < 0.001);
+    QVERIFY(qAbs((d3.learnedScore - d1.learnedScore) - 0.05 * 79.0) < 0.001);
+    QVERIFY(d1.learnedScore < d2.learnedScore);
+    QVERIFY(d2.learnedScore < d3.learnedScore);
+}
+
+void TestHybridDeletionFactors::testWatchDistanceChainOffsets()
+{
+    // Anime 60 (12 eps) -> Anime 61 (12 eps). Active session is on 60 at ep10.
+    // Candidate ep2 of 61 is at global episode 12 + 2 = 14, distance 4.
+    insertAnime(60, 12, 0, 61);
+    insertAnime(61, 12, 60, 0);
+    insertFile(1, 61, 611, 921, 200LL * 1024 * 1024, "/test/sequel-ep2.mkv", 2);
+    insertFile(2, 61, 613, 923, 200LL * 1024 * 1024, "/test/sequel-ep9.mkv", 9);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    sessionManager.startSession(60, 10);
+
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+    const DeletionCandidate d2 = classifier.classify(1);  // distance 4
+    const DeletionCandidate d9 = classifier.classify(2);  // distance 11
+    QVERIFY(qAbs((d2.learnedScore - d9.learnedScore) - 0.05 * 7.0) < 0.001);
+    QVERIFY(d9.learnedScore < d2.learnedScore);
+}
+
+void TestHybridDeletionFactors::testWatchDistanceNoSessionNoPenalty()
+{
+    insertAnime(52, 12);
+    insertFile(1, 52, 521, 931, 200LL * 1024 * 1024, "/test/nosession-ep1.mkv", 1);
+    insertFile(2, 52, 522, 932, 200LL * 1024 * 1024, "/test/nosession-ep10.mkv", 10);
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate d1 = classifier.classify(1);
+    const DeletionCandidate d10 = classifier.classify(2);
+    QVERIFY(qAbs(d1.learnedScore - d10.learnedScore) < 0.001);
+    QVERIFY(!d1.reason.contains("watch distance"));
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

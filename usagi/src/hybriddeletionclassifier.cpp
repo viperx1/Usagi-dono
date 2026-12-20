@@ -52,8 +52,6 @@ void HybridDeletionClassifier::refreshCaches() const
     // Preload all local files once so tier checks can look up alternatives in
     // memory instead of issuing several queries per classified file.
     m_episodeAlternatives.clear();
-    m_watchDistanceRows.clear();
-    m_watchAverageBySession.clear();
     m_watchedAtByEid.clear();
     m_viewDateByEid.clear();
     m_lastWatchedByAid.clear();
@@ -80,22 +78,6 @@ void HybridDeletionClassifier::refreshCaches() const
         alt.audioLang = q.value(5).toString();
         alt.subLang   = q.value(6).toString();
         m_episodeAlternatives[q.value(1).toInt()].append(alt);
-    }
-
-    // Preload all local file episode positions for per-chain watch-distance averages.
-    QSqlQuery posQ(db);
-    if (posQ.exec("SELECT m.aid, e.epno "
-                  "FROM mylist m "
-                  "JOIN local_files lf ON lf.id = m.local_file "
-                  "LEFT JOIN episode e ON e.eid = m.eid "
-                  "WHERE lf.path IS NOT NULL AND lf.path != '' AND m.state != 3")) {
-        while (posQ.next()) {
-            const int aid = posQ.value(0).toInt();
-            const int episode = parseEpisodeNumber(posQ.value(1).toString());
-            if (aid > 0 && episode > 0) {
-                m_watchDistanceRows.append(qMakePair(aid, episode));
-            }
-        }
     }
 
     // Preload episode-level watch timestamps. The local watched_episodes
@@ -316,39 +298,15 @@ HybridDeletionClassifier::computeWatchDistanceInfo(int aid, const QString &epno)
         return info;
     }
 
-    if (!m_watchAverageBySession.contains(sessionAid)) {
-        const QList<int> chain = m_sessionManager.getSeriesChain(sessionAid);
-        QHash<int, int> offsets;
-        int offset = 0;
-        for (int chainAid : chain) {
-            offsets.insert(chainAid, offset);
-            offset += m_sessionManager.getTotalEpisodesForAnime(chainAid);
-        }
-
-        const int sessionGlobalEpisode = offsets.value(sessionAid, sessionOffset) + currentEpisode;
-        double sum = 0.0;
-        int count = 0;
-        for (const auto &row : m_watchDistanceRows) {
-            if (!offsets.contains(row.first)) continue;
-            const int fileGlobalEpisode = offsets.value(row.first) + row.second;
-            sum += std::abs(fileGlobalEpisode - sessionGlobalEpisode);
-            ++count;
-        }
-        m_watchAverageBySession.insert(sessionAid, count > 0 ? (sum / count) : 0.0);
-    }
-
-    const double average = m_watchAverageBySession.value(sessionAid, 0.0);
     const int fileGlobalEpisode = requestedOffset + episodeNumber;
     const int sessionGlobalEpisode = sessionOffset + currentEpisode;
     const int distance = std::abs(fileGlobalEpisode - sessionGlobalEpisode);
-    const double excess = qMax(0.0, static_cast<double>(distance) - average);
-    const double normalizedExcess =
-        qMin(1.0, excess / qMax(1.0, average));
 
     info.known = true;
     info.distance = distance;
-    info.average = average;
-    info.penalty = WATCH_DISTANCE_FIXED_WEIGHT * normalizedExcess;
+    // Raw monotonic ranking: every episode of distance from the current
+    // session position adds the same fixed penalty. No baseline or clamp.
+    info.penalty = WATCH_DISTANCE_PER_EPISODE * distance;
     return info;
 }
 
@@ -604,10 +562,9 @@ DeletionCandidate HybridDeletionClassifier::classifyTier3(
                                 * c.factorValues.value("storage_cost", 0.0);
     c.learnedScore = learnedScore - watchInfo.penalty - viewPenalty - storagePenalty;
     if (watchInfo.known) {
-        c.reason = QString("Score: %1 (watch distance: %2 eps, chain avg %3, penalty -%4)")
+        c.reason = QString("Score: %1 (watch distance: %2 eps, penalty -%3)")
             .arg(c.learnedScore, 0, 'f', 2)
             .arg(watchInfo.distance)
-            .arg(watchInfo.average, 0, 'f', 1)
             .arg(watchInfo.penalty, 0, 'f', 2);
     } else {
         c.reason = QString("Score: %1").arg(c.learnedScore, 0, 'f', 2);

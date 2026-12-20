@@ -60,7 +60,6 @@ private:
     struct WatchDistanceInfo {
         bool known = false;
         int distance = 0;
-        double average = 0.0;
         double penalty = 0.0;   ///< Fixed deduction from keepScore (higher = more deletable)
     };
 
@@ -75,7 +74,7 @@ private:
     double computeWatchRecency(int aid, int eid) const;
     double computeViewPercentage(int aid) const;
 
-    static constexpr double WATCH_DISTANCE_FIXED_WEIGHT = 0.5;
+    static constexpr double WATCH_DISTANCE_PER_EPISODE = 0.05;
     static constexpr double VIEW_PERCENTAGE_FIXED_WEIGHT = 0.5;
     static constexpr double STORAGE_COST_FIXED_WEIGHT = 0.1;
     static constexpr double WATCH_RECENCY_TIME_CONSTANT_DAYS = 30.0;
@@ -87,8 +86,6 @@ private:
 
     mutable bool m_bulkCacheValid = false;
     mutable QHash<int, QList<EpisodeAlternative>> m_episodeAlternatives;
-    mutable QList<QPair<int, int>> m_watchDistanceRows; // (aid, episode number)
-    mutable QHash<int, double> m_watchAverageBySession; // sessionAid -> chain average distance
     mutable QHash<int, qint64> m_watchedAtByEid;        // eid -> watched_episodes.watched_at
     mutable QHash<int, qint64> m_viewDateByEid;         // eid -> max mylist.viewdate
     mutable QHash<int, qint64> m_lastWatchedByAid;      // aid -> latest timestamp (fallback)
