@@ -117,10 +117,10 @@ bool UnknownFilesManager::eventFilter(QObject *watched, QEvent *event)
     return QObject::eventFilter(watched, event);
 }
 
-void UnknownFilesManager::insertFile(const QString& filename, const QString& filepath, const QString& hash, qint64 size)
+void UnknownFilesManager::insertFile(const QString& filename, const QString& filepath, const QString& hash, qint64 size, bool verifyExists)
 {
     // Check if file exists before adding to table
-    if (!QFile::exists(filepath)) {
+    if (verifyExists && !QFile::exists(filepath)) {
         emit logMessage(QString("Skipping missing file, not adding to unknown files: %1").arg(filepath));
         return;
     }

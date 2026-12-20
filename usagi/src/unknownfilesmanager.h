@@ -82,7 +82,7 @@ public:
      * @param hash File hash (ed2k)
      * @param size File size in bytes
      */
-    void insertFile(const QString& filename, const QString& filepath, const QString& hash, qint64 size);
+    void insertFile(const QString& filename, const QString& filepath, const QString& hash, qint64 size, bool verifyExists = true);
     
     /**
      * @brief Set anime titles cache for autocomplete

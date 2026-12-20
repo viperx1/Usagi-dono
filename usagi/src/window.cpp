@@ -107,27 +107,29 @@ QList<LocalFileInfo> UnboundFilesLoaderWorker::executeQuery(QSqlDatabase &db)
     if (!query.exec()) {
         LOG(QString("Background thread: Failed to query unbound files: %1").arg(query.lastError().text()));
     } else {
+        int skippedMissing = 0;
         while (query.next()) {
             QString filepath = query.value(0).toString();
             QString filename = query.value(1).toString();
             QString hash = query.value(2).toString();
-            
-            // Use QFileInfo to get filename if not in database
+
+            // Verify existence here on the worker thread so the UI thread does
+            // not have to stat thousands of files on a potentially slow drive.
+            QFileInfo qFileInfo(filepath);
+            if (!qFileInfo.exists()) {
+                skippedMissing++;
+                continue;
+            }
             if (filename.isEmpty()) {
-                QFileInfo qFileInfo(filepath);
                 filename = qFileInfo.fileName();
             }
-            
-            // LocalFileInfo constructor will get size if file exists
+
             LocalFileInfo fileInfo(filename, filepath, hash, 0);
-            
-            // Get file size if file exists
-            QFileInfo qFileInfo(filepath);
-            if (qFileInfo.exists()) {
-                fileInfo.setSize(qFileInfo.size());
-            }
-            
+            fileInfo.setSize(qFileInfo.size());
             tempUnboundFiles.append(fileInfo);
+        }
+        if (skippedMissing > 0) {
+            LOG(QString("Background thread: Skipped %1 missing unbound file(s)").arg(skippedMissing));
         }
     }
     
@@ -2304,6 +2306,9 @@ void Window::onUnboundFilesLoadingFinished(const QList<LocalFileInfo> &files)
     m_pendingUnboundUiLoaded = 0;
     if (!m_unboundUiChunkActive) {
         m_unboundUiChunkActive = true;
+        // Keep table updates disabled across all chunks; re-enabling per chunk
+        // forced repeated layout/paint of all cell widgets (O(n^2)).
+        unknownFilesManager->setUpdatesEnabled(false);
         QTimer::singleShot(0, this, &Window::processPendingUnboundFilesChunk);
     }
 }
@@ -2311,6 +2316,9 @@ void Window::onUnboundFilesLoadingFinished(const QList<LocalFileInfo> &files)
 void Window::processPendingUnboundFilesChunk()
 {
     if (!unknownFilesManager || m_pendingUnboundUiIndex >= m_pendingUnboundUiFiles.size()) {
+        if (unknownFilesManager) {
+            unknownFilesManager->setUpdatesEnabled(true);
+        }
         if (!m_pendingUnboundUiFiles.isEmpty()) {
             LOG(QString("Successfully added %1 unbound files to UI").arg(m_pendingUnboundUiLoaded));
         }
@@ -2325,20 +2333,19 @@ void Window::processPendingUnboundFilesChunk()
                          static_cast<int>(m_pendingUnboundUiFiles.size()));
     {
         const MainThreadPhaseGuard phaseGuard("Window::onUnboundFilesLoadingFinished chunk");
-        unknownFilesManager->setUpdatesEnabled(false);
         for (int i = m_pendingUnboundUiIndex; i < end; ++i) {
             const LocalFileInfo& fileInfo = m_pendingUnboundUiFiles[i];
             unknownFilesManager->insertFile(fileInfo.filename(), fileInfo.filepath(),
-                                            fileInfo.hash(), fileInfo.size());
+                                            fileInfo.hash(), fileInfo.size(), false);
             m_pendingUnboundUiLoaded++;
         }
-        unknownFilesManager->setUpdatesEnabled(true);
     }
     m_pendingUnboundUiIndex = end;
 
     if (m_pendingUnboundUiIndex < m_pendingUnboundUiFiles.size()) {
         QTimer::singleShot(0, this, &Window::processPendingUnboundFilesChunk);
     } else {
+        unknownFilesManager->setUpdatesEnabled(true);
         LOG(QString("Successfully added %1 unbound files to UI").arg(m_pendingUnboundUiLoaded));
         m_pendingUnboundUiFiles.clear();
         m_pendingUnboundUiIndex = 0;
