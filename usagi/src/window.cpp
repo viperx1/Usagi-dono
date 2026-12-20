@@ -1335,19 +1335,30 @@ Window::Window()
             connect(worker, &FileDeletionWorker::finished, this, [this](const FileDeletionResult &result) {
                 LOG(QString("[Deletion] FileDeletionWorker finished: lid=%1 success=%2 fid=%3 ed2k='%4'")
                     .arg(result.lid).arg(result.success).arg(result.fid).arg(result.ed2k));
-                if (result.success && adbapi) {
-                    if (result.fid > 0 && !result.ed2k.isEmpty()) {
+                if (result.success) {
+                    // Queue the AniDB state update best-effort. It goes behind other
+                    // pending packets, so never gate local deletion completion on its
+                    // response (code 311); otherwise Run Now and the deletion queue
+                    // stall for minutes on a busy packet queue.
+                    if (adbapi && result.fid > 0 && !result.ed2k.isEmpty()) {
                         QString tag = adbapi->MylistAdd(result.size, result.ed2k, 0, MylistState::DELETED, "", true);
-                        LOG(QString("[Deletion] MYLISTADD state=DELETED lid=%1 tag=%2").arg(result.lid).arg(tag));
-                        m_pendingDeletions[tag] = QPair<int, int>(result.lid, result.aid);
-                    } else {
-                        LOG(QString("[Deletion] Cannot update AniDB API - missing fid/ed2k for lid=%1").arg(result.lid));
-                        m_deletionInFlight = false;
-                        if (watchSessionManager) {
-                            watchSessionManager->onFileDeletionResult(result.lid, result.aid, false);
+                        LOG(QString("[Deletion] MYLISTADD state=DELETED queued lid=%1 tag=%2")
+                            .arg(result.lid).arg(tag));
+                        if (tag != QLatin1String("0") && !tag.isEmpty()) {
+                            m_pendingDeletions[tag] = QPair<int, int>(result.lid, result.aid);
                         }
+                    } else {
+                        LOG(QString("[Deletion] Skipping AniDB MYLISTADD for lid=%1: adbapi=%2 fid=%3 ed2k='%4'")
+                            .arg(result.lid).arg(adbapi != nullptr).arg(result.fid).arg(result.ed2k));
                     }
-                } else if (!result.success) {
+
+                    LOG(QString("[Deletion] Local deletion complete for lid=%1, continuing queue")
+                        .arg(result.lid));
+                    m_deletionInFlight = false;
+                    if (watchSessionManager) {
+                        watchSessionManager->onFileDeletionResult(result.lid, result.aid, true);
+                    }
+                } else {
                     LOG(QString("[Deletion] File deletion failed for lid=%1: %2").arg(result.lid).arg(result.errorMessage));
                     m_deletionInFlight = false;
                     if (watchSessionManager) {
@@ -3159,25 +3170,13 @@ void Window::getNotifyMylistAdd(QString tag, int code)
     LOG(QString("[Window] getNotifyMylistAdd() tag=%1 code=%2 pendingDeletions=%3")
         .arg(tag).arg(code).arg(m_pendingDeletions.size()));
     
-    // Check if this is a pending file deletion awaiting API confirmation
-    if (code == 311 && m_pendingDeletions.contains(tag)) {
+    // API response for a queued MYLISTADD state=DELETED (from deletion or
+    // external file removal). Local deletion state was already finalized when
+    // the file operation completed, so just consume/log the response.
+    if (m_pendingDeletions.contains(tag)) {
         QPair<int, int> deletion = m_pendingDeletions.take(tag);
-        int lid = deletion.first;
-        int aid = deletion.second;
-        
-        LOG(QString("[Window] Received API confirmation (code 311) for file deletion lid=%1, aid=%2 - notifying WatchSessionManager")
-            .arg(lid).arg(aid));
-        m_deletionInFlight = false;
-        
-        // Now that API has confirmed the deletion, notify WatchSessionManager
-        // This will trigger the next deletion if space is still below threshold
-        if (watchSessionManager) {
-            watchSessionManager->onFileDeletionResult(lid, aid, true);
-        } else {
-            LOG(QString("[Window] WARNING: watchSessionManager is null, cannot report deletion result for lid=%1").arg(lid));
-        }
-        
-        // Don't process this tag further - it was for a deletion, not a regular mylist add
+        LOG(QString("[Window] API response code=%1 for deletion MYLISTADD lid=%2, aid=%3")
+            .arg(code).arg(deletion.first).arg(deletion.second));
         return;
     }
     
