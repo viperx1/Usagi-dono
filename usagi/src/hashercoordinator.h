@@ -18,6 +18,7 @@
 #include <QFileInfo>
 #include <QStringList>
 #include <QList>
+#include <QHash>
 #include <QRegularExpression>
 #include <QTableWidget>
 #include <QUrl>
@@ -80,7 +81,8 @@ public:
     
     // Public methods for file management (needed by Window)
     bool shouldFilterFile(const QString &filePath);
-    void hashesInsertRow(QFileInfo file, Qt::CheckState renameState, const QString& preloadedHash = QString());
+    bool shouldFilterFileName(const QString &fileName);
+    void hashesInsertRow(QFileInfo file, Qt::CheckState renameState, const QString& preloadedHash = QString(), qint64 fileSize = -1);
     QStringList getFilesNeedingHash();
     void setupHashingProgress(const QStringList &files);
     void queueHashedFileForProcessing(const HashingTask &task);
@@ -127,6 +129,8 @@ private:
     void updateFilterCache();
     int calculateTotalHashParts(const QStringList &files);
     void processPendingHashedFiles();
+    int findRowForHashedFile(const ed2k::ed2kfilestruct &fileData);
+    void maybeEmitHashingFinished();
     
     // UI Widgets
     QWidget *m_pageHasherParent;
@@ -170,12 +174,15 @@ private:
     QMutex m_fileRequestMutex;
     
     // Deferred processing
-    static const int HASHED_FILES_BATCH_SIZE = 5;
+    static const int HASHED_FILES_BATCH_SIZE = 25;
     static const int HASHED_FILES_TIMER_INTERVAL = 10;
     QList<HashingTask> m_pendingHashedFilesQueue;
     QTimer *m_hashedFilesProcessingTimer;
     QColor m_hashedFileColor;
     QMutex m_deferredProcessingMutex;  // Protects m_pendingHashedFilesQueue
+    QHash<QString, int> m_rowIndexByPath;
+    bool m_hasherThreadsFinished = false;
+    bool m_emitHashingFinishedPending = false;
     
     // Filter cache
     QString m_cachedFilterMasks;

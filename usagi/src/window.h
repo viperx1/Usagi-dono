@@ -253,6 +253,8 @@ private:
 	void changeEvent(QEvent *event);
     QTimer *safeclose;
     QTimer *startupTimer;
+    QTimer *m_logFlushTimer;
+    QString m_pendingLogBuffer;
     QElapsedTimer waitforlogout;
     
     // Hashing progress tracking using ProgressTracker utility class
@@ -500,7 +502,7 @@ private slots:
 public:
 	// page hasher
     hashes_ *hashes;
-    void hashesinsertrow(QFileInfo file, Qt::CheckState ren, const QString& preloadedHash = QString());
+    void hashesinsertrow(QFileInfo file, Qt::CheckState ren, const QString& preloadedHash = QString(), qint64 fileSize = -1);
     void loadUnboundFiles();
 	int parseMylistExport(const QString &tarGzPath);
     

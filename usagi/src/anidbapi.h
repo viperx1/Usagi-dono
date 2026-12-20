@@ -13,6 +13,7 @@
 #include <QSqlError>
 #include <QtWidgets/QMessageBox>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QTimer>
 #include <bitset>
 #include <zlib.h>
@@ -105,6 +106,9 @@ private:
 	QString enc; // = utf8
 	QHostAddress anidbaddr; // api.anidb.net
 	int anidbport; // 9000
+	bool m_hostLookupInProgress;
+	bool m_hostResolved;
+	void resolveHostAsync();
 
 	QString SID; // session id
 	char buf[20000];
@@ -375,9 +379,12 @@ public:
 	int UpdateLocalPath(QString tag, QString localPath);
 	int LinkLocalFileToMylist(qint64 size, QString ed2kHash, QString localPath);
 	void UpdateLocalFileStatus(QString localPath, int status);
+	void batchUpdateLocalFileStatus(const QStringList& localPaths, int status);
 	void UpdateLocalFileBindingStatus(QString localPath, int bindingStatus);
 	void updateLocalFileHash(QString localPath, QString ed2kHash, int status);
 	void batchUpdateLocalFileHashes(const QList<QPair<QString, QString>>& pathHashPairs, int status);
+	void batchUpdateLocalFileHashesWithSizes(const QList<QPair<QString, QString>>& pathHashPairs,
+	                                         const QHash<QString, qint64>& fileSizes, int status);
 	QString getLocalFileHash(QString localPath);
 	
 	/**

@@ -10,6 +10,8 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QProgressBar>
+#include <QMap>
+#include "deletioncandidate.h"
 
 class AnimeCard;
 class MyListCardManager;
@@ -52,7 +54,7 @@ public:
     void setPreviewMode(bool preview);
 
 signals:
-    void deleteFileRequested(int lid);
+    void deleteFileRequested(int lid, const QString &reason, const QString &deletionType);
     void runNowRequested();
     void pauseRequested();
     void lockAnimeRequested(int aid);
@@ -79,9 +81,11 @@ private:
     void setupQueueGroupBox();
     void setupHistoryGroupBox();
 
-    void populateAvsB(const DeletionCandidate &a, const DeletionCandidate &b);
+    void populateAvsB(const DeletionCandidate &a, const DeletionCandidate &b,
+                      const QString &target, const QString &promptReason);
     void populateAvsBReadOnly(const DeletionHistoryEntry &entry);
-    void populateAvsBSingleConfirmation(const DeletionCandidate &candidate);
+    void populateAvsBSingleConfirmation(const DeletionCandidate &candidate,
+                                        const QString &promptReason);
     void populateWeights();
     void populateQueue();
     void populateHistory();
@@ -95,6 +99,15 @@ private:
 
     QString formatFileDetails(const DeletionCandidate &c) const;
     QString formatTier(int tier) const;
+    QString formatCandidateLog(const DeletionCandidate &c) const;
+    QString formatFactorsLog(const QMap<QString, double> &factors) const;
+    QString formatWeightsLog() const;
+    void logPresentedChoice(const QString &mode,
+                            const QString &target,
+                            const QString &promptReason,
+                            const DeletionCandidate &a,
+                            const DeletionCandidate *b) const;
+    static QString groupLabelFor(const DeletionCandidate &c);
 
     // ── References ──
     DeletionQueue &m_queue;
@@ -106,6 +119,10 @@ private:
     // ── State ──
     int m_currentALid = -1;
     int m_currentBLid = -1;
+    DeletionCandidate m_currentA;
+    DeletionCandidate m_currentB;
+    QString m_currentTarget;       ///< factor, "group_preference", "__manual__", or empty
+    QString m_currentPromptReason;
     bool m_readOnlyMode = false;
     bool m_previewMode  = true;
 

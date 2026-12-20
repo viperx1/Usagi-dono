@@ -154,6 +154,7 @@ private:
     QMenu *m_trayIconMenu;
     
     // Settings
+    bool m_systemTrayAvailable;
     bool m_minimizeToTrayEnabled;
     bool m_closeToTrayEnabled;
     bool m_startMinimizedEnabled;

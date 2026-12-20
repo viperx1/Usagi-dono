@@ -332,6 +332,11 @@ private:
     // Track failed deletions to avoid retrying immediately
     QSet<int> m_failedDeletions;
     
+    // Cached preferred languages for bulk deletion classification
+    mutable bool m_preferredCacheValid = false;
+    mutable QStringList m_preferredAudioList;
+    mutable QStringList m_preferredSubList;
+    
     // Settings
     int m_aheadBuffer;                          // Episodes to keep ahead
     DeletionThresholdType m_thresholdType;      // Threshold type
@@ -356,6 +361,10 @@ private:
     void ensureTablesExist();
     
     // Helper methods for new marking criteria
+    void refreshPreferredLanguageCache() const;
+    bool matchesLanguageList(const QString &langValue, const QStringList &prefList) const;
+    bool matchesPreferredAudioLanguageValue(const QString &audioLang) const;
+    bool matchesPreferredSubtitleLanguageValue(const QString &subLang) const;
     bool matchesPreferredAudioLanguage(int lid) const;
     bool matchesPreferredSubtitleLanguage(int lid) const;
     int getQualityScore(const QString& quality) const;  // Convert AniDB quality string to numeric score

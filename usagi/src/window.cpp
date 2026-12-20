@@ -311,6 +311,35 @@ void ExternalDeletionWorker::doWork()
         return;
     }
     
+    // Reuse prepared statements and wrap the whole batch in a single transaction.
+    // Without the transaction, every deleted file caused 2-4 individual
+    // auto-commits (each with an fsync), making a few thousand deletions take minutes.
+    QElapsedTimer workerTimer;
+    workerTimer.start();
+    const bool useTransaction = threadDb.transaction();
+    if (!useTransaction) {
+        LOG("[ExternalDeletionWorker] Failed to start transaction, will use individual commits: " + threadDb.lastError().text());
+    }
+    
+    QSqlQuery lookupQuery(threadDb);
+    lookupQuery.prepare("SELECT m.lid, m.aid, m.fid, f.size, f.ed2k "
+              "FROM local_files lf "
+              "INNER JOIN mylist m ON m.local_file = lf.id "
+              "LEFT JOIN file f ON m.fid = f.fid "
+              "WHERE lf.path = ?");
+    
+    QSqlQuery delLocal(threadDb);
+    delLocal.prepare("DELETE FROM local_files WHERE path = ?");
+    
+    QSqlQuery updateMylist(threadDb);
+    updateMylist.prepare("UPDATE mylist SET state = ?, local_file = NULL WHERE lid = ?");
+    
+    QSqlQuery delChunks(threadDb);
+    delChunks.prepare("DELETE FROM watch_chunks WHERE lid = ?");
+    
+    int mylistUpdates = 0;
+    int localOnlyCleanups = 0;
+    
     for (const QString &path : m_deletedPaths) {
         FileDeletionResult result;
         result.filePath = path;
@@ -321,45 +350,38 @@ void ExternalDeletionWorker::doWork()
         result.size = 0;
         
         // Look up the local_files entry by path, then join to mylist
-        QSqlQuery lookupQuery(threadDb);
-        lookupQuery.prepare("SELECT m.lid, m.aid, m.fid, f.size, f.ed2k "
-                  "FROM local_files lf "
-                  "INNER JOIN mylist m ON m.local_file = lf.id "
-                  "LEFT JOIN file f ON m.fid = f.fid "
-                  "WHERE lf.path = ?");
-        lookupQuery.addBindValue(path);
-        
+        lookupQuery.bindValue(0, path);
+        bool found = false;
         if (lookupQuery.exec() && lookupQuery.next()) {
+            found = true;
             result.lid = lookupQuery.value(0).toInt();
             result.aid = lookupQuery.value(1).toInt();
             result.fid = lookupQuery.value(2).toInt();
             result.size = lookupQuery.value(3).toLongLong();
             result.ed2k = lookupQuery.value(4).toString();
-            
+        }
+        lookupQuery.finish();
+        
+        if (found) {
+            ++mylistUpdates;
             LOG(QString("[ExternalDeletionWorker] Found mylist entry for deleted file: lid=%1, aid=%2, path=%3")
                 .arg(result.lid).arg(result.aid).arg(path));
             
             // Remove from local_files
-            QSqlQuery delLocal(threadDb);
-            delLocal.prepare("DELETE FROM local_files WHERE path = ?");
-            delLocal.addBindValue(path);
+            delLocal.bindValue(0, path);
             if (!delLocal.exec()) {
                 LOG(QString("[ExternalDeletionWorker] Failed to delete from local_files: %1").arg(delLocal.lastError().text()));
             }
             
             // Update mylist state to deleted and clear local_file reference
-            QSqlQuery updateMylist(threadDb);
-            updateMylist.prepare("UPDATE mylist SET state = ?, local_file = NULL WHERE lid = ?");
-            updateMylist.addBindValue(MylistState::DELETED);
-            updateMylist.addBindValue(result.lid);
+            updateMylist.bindValue(0, MylistState::DELETED);
+            updateMylist.bindValue(1, result.lid);
             if (!updateMylist.exec()) {
                 LOG(QString("[ExternalDeletionWorker] Failed to update mylist state: %1").arg(updateMylist.lastError().text()));
             }
             
             // Clear watch chunks
-            QSqlQuery delChunks(threadDb);
-            delChunks.prepare("DELETE FROM watch_chunks WHERE lid = ?");
-            delChunks.addBindValue(result.lid);
+            delChunks.bindValue(0, result.lid);
             if (!delChunks.exec()) {
                 LOG(QString("[ExternalDeletionWorker] Failed to delete watch_chunks: %1").arg(delChunks.lastError().text()));
             }
@@ -367,10 +389,8 @@ void ExternalDeletionWorker::doWork()
             result.success = true;
         } else {
             // No mylist entry found - just clean up local_files if it exists
-            LOG(QString("[ExternalDeletionWorker] No mylist entry for deleted file, cleaning local_files: %1").arg(path));
-            QSqlQuery delLocal(threadDb);
-            delLocal.prepare("DELETE FROM local_files WHERE path = ?");
-            delLocal.addBindValue(path);
+            ++localOnlyCleanups;
+            delLocal.bindValue(0, path);
             if (!delLocal.exec()) {
                 LOG(QString("[ExternalDeletionWorker] Failed to delete from local_files: %1").arg(delLocal.lastError().text()));
             }
@@ -378,6 +398,16 @@ void ExternalDeletionWorker::doWork()
         
         results.append(result);
     }
+    
+    if (useTransaction) {
+        if (!threadDb.commit()) {
+            LOG(QString("[ExternalDeletionWorker] Failed to commit transaction: %1").arg(threadDb.lastError().text()));
+            threadDb.rollback();
+        }
+    }
+    
+    LOG(QString("[ExternalDeletionWorker] Processed %1 deleted path(s) in %4 ms: %2 mylist entr(y/ies) updated, %3 local_files-only cleaned")
+        .arg(m_deletedPaths.size()).arg(mylistUpdates).arg(localOnlyCleanups).arg(workerTimer.elapsed()));
     
     threadDb.close();
     LOG(QString("[ExternalDeletionWorker] Database closed, removing connection '%1'").arg(connectionName));
@@ -405,6 +435,7 @@ Window::Window()
 	
 	// Initialize UI pointers to nullptr before any signal connections
 	logOutput = nullptr;
+	m_logFlushTimer = nullptr;
 	
 	// Initialize notification tracking
 	expectedNotificationsToCheck = 0;
@@ -438,11 +469,9 @@ Window::Window()
     // Connect to application aboutToQuit signal to handle external termination
     connect(qApp, &QApplication::aboutToQuit, this, &Window::onApplicationAboutToQuit);
 
-    // Timer for startup initialization (delayed to ensure UI is ready)
-    startupTimer = new QTimer(this);
-    startupTimer->setSingleShot(true);
-    startupTimer->setInterval(1000);
-    connect(startupTimer, SIGNAL(timeout()), this, SLOT(startupInitialization()));
+    // Startup data loading is started at the end of the constructor (before show())
+    // so background database work overlaps with the window being shown.
+    startupTimer = nullptr;
 
     // main window
     this->setWindowTitle("Usagi");
@@ -570,7 +599,7 @@ Window::Window()
     // Connect UnknownFilesManager signals
     connect(unknownFilesManager, &UnknownFilesManager::logMessage, this, &Window::getNotifyLogAppend);
     connect(unknownFilesManager, &UnknownFilesManager::fileNeedsHashing, this, [this](const QFileInfo& fileInfo, Qt::CheckState renameState, const QString& preloadedHash) {
-        hashesinsertrow(fileInfo, renameState, preloadedHash);
+        hashesinsertrow(fileInfo, renameState, preloadedHash, fileInfo.size());
     });
     connect(unknownFilesManager, &UnknownFilesManager::requestStartHasher, this, [this]() {
         // Only start if the button is enabled (i.e., hasher is not already running)
@@ -1197,13 +1226,16 @@ Window::Window()
     
     // Wire Current Choice delete requests to the same deletion pipeline
     connect(currentChoiceWidget, &CurrentChoiceWidget::deleteFileRequested,
-            this, [this](int lid) {
+            this, [this](int lid, const QString &reason, const QString &deletionType) {
         if (!watchSessionManager) return;
         // Store candidate info from the queue for history recording
         for (const DeletionCandidate &c : deletionQueue->candidates()) {
             if (c.lid == lid) {
                 DeletionCandidate info = c;
-                info.reason = info.reason.isEmpty() ? "user_avsb" : info.reason;
+                info.reason = reason.isEmpty()
+                    ? (info.reason.isEmpty() ? QStringLiteral("user_avsb") : info.reason)
+                    : reason;
+                info.deletionType = deletionType;
                 // Capture file size now before the file is deleted
                 QFileInfo fi(info.filePath);
                 info.fileSize = fi.exists() ? fi.size() : 0;
@@ -1241,7 +1273,8 @@ Window::Window()
         // Record deletion history if we have candidate info
         if (deletionHistoryManager && m_pendingDeletionInfo.contains(lid)) {
             const DeletionCandidate &info = m_pendingDeletionInfo[lid];
-            QString deletionType = (info.tier < DeletionTier::LEARNED_PREFERENCE) ? "procedural"
+            QString deletionType = !info.deletionType.isEmpty() ? info.deletionType
+                                 : (info.tier < DeletionTier::LEARNED_PREFERENCE) ? "procedural"
                                  : (factorWeightLearner && factorWeightLearner->isTrained()) ? "learned_auto"
                                  : "user_avsb";
             deletionHistoryManager->recordDeletion(
@@ -1393,13 +1426,13 @@ Window::Window()
     
     adbapi->CreateSocket();
 
-    // Automatically load mylist on startup (using timer for delayed initialization)
-    startupTimer->start();
+    // Automatically load mylist on startup. Starting now (before show()) lets the
+    // worker threads run while the window is being shown and avoids any startup delay.
+    mylistStatusLabel->setText("MyList Status: Loading in background...");
+    startBackgroundLoading();
 
-    // Auto-start directory watcher if enabled
-    if (directoryWatcherManager) {
-        directoryWatcherManager->applyStartupBehavior();
-    }
+    // Directory watcher auto-start is deferred until after the initial mylist load
+    // (see onMylistLoadingFinished) so its database scan cannot delay the window.
     
     // Initialize system tray manager
     trayIconManager = new TrayIconManager(loadUsagiIcon(), this);
@@ -1967,16 +2000,34 @@ void Window::onMylistLoadingFinished(const QList<int> &aids)
     // Perform initial scan for file marking after mylist is loaded
     if (watchSessionManager) {
         LOG("[Window] Mylist loaded, triggering initial file marking scan");
+        bool queueRebuiltDuringScan = false;
+        QMetaObject::Connection conn = connect(deletionQueue, &DeletionQueue::queueRebuilt,
+                                               this, [&queueRebuiltDuringScan]() { queueRebuiltDuringScan = true; });
         watchSessionManager->performInitialScan();
+        disconnect(conn);
         LOG("[Window] Initial file marking scan triggered");
-    }
-    
-    // Rebuild the deletion queue now that mylist + local_files data is available
-    if (deletionQueue) {
-        LOG("[Window] Mylist loaded, rebuilding deletion queue");
+
+        // Rebuild the deletion queue now that mylist + local_files data is available
+        // (unless the initial scan already triggered a rebuild via deletionCycleRequested)
+        if (deletionQueue && !queueRebuiltDuringScan) {
+            LOG("[Window] Mylist loaded, rebuilding deletion queue");
+            deletionQueue->rebuild();
+        }
+    } else if (deletionQueue) {
         deletionQueue->rebuild();
     }
     
+    // Start the directory watcher only after the initial UI load is done so that
+    // loading processed-file state and scanning the watched directory cannot delay
+    // the window becoming usable.
+    if (directoryWatcherManager) {
+        QTimer::singleShot(0, this, [this]() {
+            if (directoryWatcherManager) {
+                directoryWatcherManager->applyStartupBehavior();
+            }
+        });
+    }
+
     LOG("[Window] onMylistLoadingFinished complete");
 }
 
@@ -2378,7 +2429,30 @@ void Window::getNotifyLogAppend(QString str)
 	t = t.currentTime();
 	QString a;
 	a = QString("%1: %2").arg(t.toString(), str);
-	logOutput->append(a);
+
+	// Batch log lines and flush them from a short timer. Appending every single
+	// line straight to QTextEdit is expensive during startup when hundreds of
+	// log messages are emitted from background threads.
+	if (!m_logFlushTimer) {
+		m_logFlushTimer = new QTimer(this);
+		m_logFlushTimer->setSingleShot(true);
+		m_logFlushTimer->setInterval(100);
+		connect(m_logFlushTimer, &QTimer::timeout, this, [this]() {
+			if (!logOutput || m_pendingLogBuffer.isEmpty()) {
+				return;
+			}
+			QString chunk = m_pendingLogBuffer;
+			m_pendingLogBuffer.clear();
+			logOutput->append(chunk);
+		});
+	}
+	if (!m_pendingLogBuffer.isEmpty()) {
+		m_pendingLogBuffer += '\n';
+	}
+	m_pendingLogBuffer += a;
+	if (!m_logFlushTimer->isActive()) {
+		m_logFlushTimer->start();
+	}
 	
 	// Note: This slot updates the UI log tab with timestamp
 	// CrashLog is kept separate for emergency crash situations only
@@ -3027,10 +3101,10 @@ void Window::updateOrAddMylistEntry(int lid)
 	}
 }
 
-void Window::hashesinsertrow(QFileInfo file, Qt::CheckState ren, const QString& preloadedHash)
+void Window::hashesinsertrow(QFileInfo file, Qt::CheckState ren, const QString& preloadedHash, qint64 fileSize)
 {
 	// Delegate to HasherCoordinator which owns the hashes table and hasher logic
-	hasherCoordinator->hashesInsertRow(file, ren, preloadedHash);
+	hasherCoordinator->hashesInsertRow(file, ren, preloadedHash, fileSize);
 }
 
 void Window::loadMylistFromDatabase()
@@ -3407,12 +3481,21 @@ void Window::onWatcherNewFilesDetected(const QStringList &filePaths)
 		QFileInfo fileInfo(filePath);
 		
 		// Check if file should be filtered (delegate to HasherCoordinator)
-		if (hasherCoordinator->shouldFilterFile(filePath)) {
+		if (hasherCoordinator->shouldFilterFileName(fileInfo.fileName())) {
 			continue; // Skip this file
 		}
 		
-		QString preloadedHash = hashInfoMap.contains(filePath) ? hashInfoMap[filePath].hash() : QString();
-		hashesinsertrow(fileInfo, Qt::Unchecked, preloadedHash);
+		auto hashIt = hashInfoMap.constFind(filePath);
+		QString preloadedHash;
+		qint64 fileSize = -1;
+		if (hashIt != hashInfoMap.constEnd()) {
+			preloadedHash = hashIt->hash();
+			fileSize = hashIt->fileSize();
+		}
+		if (fileSize < 0) {
+			fileSize = fileInfo.size();
+		}
+		hashesinsertrow(fileInfo, Qt::Unchecked, preloadedHash, fileSize);
 	}
 	
 	// Re-enable table updates after bulk insertion
@@ -3474,9 +3557,11 @@ void Window::onWatcherNewFilesDetected(const QStringList &filePaths)
 			QString filename = hashes->item(rowIndex, 0)->text();
 			QString hexdigest = hashes->item(rowIndex, 9)->text();
 			
-			// Get file size
-			QFileInfo fileInfo(filePath);
-			qint64 fileSize = fileInfo.size();
+			// Use the cached size from the table (avoids re-stat'ing each file)
+			qint64 fileSize = hashes->item(rowIndex, 2)->data(Qt::UserRole).toLongLong();
+			if (fileSize < 0) {
+				fileSize = QFileInfo(filePath).size();
+			}
 			
 			// Queue for deferred processing using HasherCoordinator
 			HashingTask task(filePath, filename, hexdigest, fileSize);
@@ -3544,11 +3629,11 @@ void Window::onWatcherFilesDeleted(const QStringList &filePaths)
 	connect(worker, &ExternalDeletionWorker::finished, this, [this](const QList<FileDeletionResult> &results) {
 		LOG(QString("[ExternalDeletion] Worker finished with %1 result(s)").arg(results.size()));
 		QSet<int> affectedLids;
+		int skippedResults = 0;
 		
 		for (const FileDeletionResult &result : results) {
 			if (!result.success || result.lid == 0) {
-				LOG(QString("[ExternalDeletion] Skipping result: success=%1, lid=%2, path=%3")
-					.arg(result.success).arg(result.lid).arg(result.filePath));
+				++skippedResults;
 				continue;
 			}
 			
@@ -3566,6 +3651,9 @@ void Window::onWatcherFilesDeleted(const QStringList &filePaths)
 			
 			LOG(QString("[ExternalDeletion] Updated records for externally deleted file: lid=%1, aid=%2, path=%3")
 				.arg(result.lid).arg(result.aid).arg(result.filePath));
+		}
+		if (skippedResults > 0) {
+			LOG(QString("[ExternalDeletion] Skipped %1 local_files-only/no-op result(s)").arg(skippedResults));
 		}
 		
 		// Refresh anime cards for all affected lids

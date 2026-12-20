@@ -2,6 +2,9 @@
 #define HYBRIDDELETIONCLASSIFIER_H
 
 #include <QObject>
+#include <QHash>
+#include <QList>
+#include <QPair>
 #include "deletioncandidate.h"
 
 class DeletionLockManager;
@@ -36,17 +39,49 @@ public:
      */
     QMap<QString, double> normalizeFactors(int lid) const;
 
+    /**
+     * @brief Refresh cached settings used during a bulk classification pass.
+     */
+    void refreshCaches() const;
+
 private:
-    DeletionCandidate classifyHiddenAnime(int lid) const;
-    DeletionCandidate classifyTier0(int lid) const;
-    DeletionCandidate classifyTier1(int lid) const;
-    DeletionCandidate classifyTier2(int lid) const;
-    DeletionCandidate classifyTier3(int lid) const;
-    bool isEligibleForDeletion(int lid) const;
+    struct EpisodeAlternative {
+        int lid = 0;
+        QString path;
+        int state = 0;
+        QString quality;
+        QString audioLang;
+        QString subLang;
+    };
+
+    DeletionCandidate classifyTier0(int lid, int eid, int state) const;
+    DeletionCandidate classifyTier1(int lid, int eid, int viewed, const QString &quality) const;
+    DeletionCandidate classifyTier2(int lid, int eid, const QString &audioLang, const QString &subLang) const;
+    struct WatchDistanceInfo {
+        bool known = false;
+        int distance = 0;
+        double average = 0.0;
+        double penalty = 0.0;   ///< Fixed deduction from keepScore (higher = more deletable)
+    };
+
+    DeletionCandidate classifyTier3(int lid, double storageCost,
+                                    const WatchDistanceInfo &watchInfo) const;
+    QMap<QString, double> buildFactors(double storageCost) const;
+    WatchDistanceInfo computeWatchDistanceInfo(int aid, const QString &epno) const;
+    double computeStorageCost(qint64 fileSize) const;
+
+    static constexpr double WATCH_DISTANCE_FIXED_WEIGHT = 0.5;
+    static constexpr qint64 STORAGE_COST_REFERENCE_BYTES = 4LL * 1024 * 1024 * 1024;
+    static constexpr double NEUTRAL_FACTOR_VALUE = 0.5;
 
     const DeletionLockManager &m_lockManager;
     const FactorWeightLearner &m_learner;
     const WatchSessionManager &m_sessionManager;
+
+    mutable bool m_bulkCacheValid = false;
+    mutable QHash<int, QList<EpisodeAlternative>> m_episodeAlternatives;
+    mutable QList<QPair<int, int>> m_watchDistanceRows; // (aid, episode number)
+    mutable QHash<int, double> m_watchAverageBySession; // sessionAid -> chain average distance
 };
 
 #endif // HYBRIDDELETIONCLASSIFIER_H

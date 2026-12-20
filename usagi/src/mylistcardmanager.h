@@ -149,6 +149,9 @@ public:
     // This prevents race conditions by bulk-loading data before chain building starts
     void preloadRelationDataForChainExpansion(const QList<int>& baseAids);
     
+    // Fetch poster image bytes lazily from the database (cached after first fetch)
+    QByteArray getPosterData(int aid);
+
     // Create a card for an anime (data must be preloaded first via preloadCardCreationData)
     AnimeCard* createCard(int aid);
     
@@ -254,7 +257,7 @@ private:
     class CardCreationData {
     public:
         CardCreationData() 
-            : isHidden(false), is18Restricted(false), eptotal(0), lastPlayed(0), recentEpisodeAirDate(0), hasData(false) {}
+            : posterLoaded(false), isHidden(false), is18Restricted(false), eptotal(0), lastPlayed(0), recentEpisodeAirDate(0), hasData(false) {}
         
         // Anime basic info - public members for direct access (struct-like interface)
         QString nameRomaji;
@@ -265,6 +268,7 @@ private:
         QString endDate;
         QString picname;
         QByteArray posterData;
+        bool posterLoaded;  // True once posterData has been fetched from the database
         QString category;
         QString rating;
         QString tagNameList;

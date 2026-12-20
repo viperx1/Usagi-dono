@@ -34,26 +34,11 @@ AniDBApi::AniDBApi(QString client_, int clientver_)
 	clientver = clientver_; //1;
 	enc = "utf8";
 	
-	// Skip DNS lookup in test mode to avoid network-related crashes on Windows
-	if (qgetenv("USAGI_TEST_MODE") != "1")
-	{
-		host = QHostInfo::fromName("api.anidb.net");
-		const QList<QHostAddress> addresses = host.addresses();
-		if(!addresses.isEmpty())
-		{
-			anidbaddr.setAddress(addresses.first().toIPv4Address());
-		}
-		else
-		{
-			// Fallback to a default IP or leave uninitialized
-			// DNS resolution failed, socket operations will be skipped
-			Logger::log("[AniDB Error] DNS resolution for api.anidb.net failed", __FILE__, __LINE__);
-		}
-	}
-	else
-	{
-		// Test mode - skip DNS lookup
-	}
+	// DNS resolution is performed asynchronously when the socket is created.
+	// Never block application startup on a synchronous network lookup.
+	host = QHostInfo();
+	m_hostLookupInProgress = false;
+	m_hostResolved = false;
 	
 	anidbport = 9000;
 	loggedin = 0;
@@ -178,8 +163,15 @@ AniDBApi::AniDBApi(QString client_, int clientver_)
 		query.exec("CREATE INDEX IF NOT EXISTS `idx_mylist_gid` ON `mylist`(`gid`);");
 		query.exec("CREATE INDEX IF NOT EXISTS `idx_episode_eid` ON `episode`(`eid`);");
 		query.exec("CREATE INDEX IF NOT EXISTS `idx_file_fid` ON `file`(`fid`);");
+		// Index file lookup by size+ed2k (used heavily by LocalIdentify, File and hashing).
+		query.exec("CREATE INDEX IF NOT EXISTS `idx_file_size_ed2k` ON `file`(`size`, `ed2k`);");
+		// Index GetTag's lookup of queued packet commands by string.
+		query.exec("CREATE INDEX IF NOT EXISTS `idx_packets_str` ON `packets`(`str`);");
 		// Create index on local_files for duplicate detection by ed2k_hash
 		query.exec("CREATE INDEX IF NOT EXISTS `idx_local_files_ed2k_hash` ON `local_files`(`ed2k_hash`);");
+		// Index mylist.local_file so directory-watcher deletion cleanup can look up
+		// mylist entries by local_files.id without scanning the whole mylist table.
+		query.exec("CREATE INDEX IF NOT EXISTS `idx_mylist_local_file` ON `mylist`(`local_file`);");
 		
 		// Add playback tracking columns to mylist if they don't exist
 		query.exec("ALTER TABLE `mylist` ADD COLUMN `playback_position` INTEGER DEFAULT 0");
@@ -447,6 +439,7 @@ int AniDBApi::ed2khash(QString filepath)
 			hash.filename = fileinfo.fileName();
 			hash.size = fileSize;
 			hash.hexdigest = existingHash;
+			hash.filePath = fileinfo.absoluteFilePath();
 			
 			// Emit the signal as if we just computed the hash
 			emit notifyFileHashed(hash);
@@ -460,6 +453,45 @@ int AniDBApi::ed2khash(QString filepath)
 	
 	// No existing hash, or file doesn't exist - compute it using the parent class method
 	return ed2k::ed2khash(filepath);
+}
+
+void AniDBApi::resolveHostAsync()
+{
+	if (m_hostResolved || m_hostLookupInProgress) {
+		return;
+	}
+	// Test mode skips DNS entirely to avoid network-related crashes on Windows
+	if (qgetenv("USAGI_TEST_MODE") == "1") {
+		return;
+	}
+
+	m_hostLookupInProgress = true;
+	QHostInfo::lookupHost(QStringLiteral("api.anidb.net"), this, [this](const QHostInfo &info) {
+		m_hostLookupInProgress = false;
+		if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
+			Logger::log("[AniDB Error] DNS resolution for api.anidb.net failed: " + info.errorString(),
+			            __FILE__, __LINE__);
+			return;
+		}
+
+		const QList<QHostAddress> addresses = info.addresses();
+		anidbaddr = QHostAddress();
+		for (const QHostAddress &address : addresses) {
+			if (address.protocol() == QAbstractSocket::IPv4Protocol) {
+				anidbaddr = address;
+				break;
+			}
+		}
+		if (anidbaddr.isNull()) {
+			anidbaddr.setAddress(addresses.first().toIPv4Address());
+		}
+		host = info;
+		m_hostResolved = true;
+
+		if (Socket != nullptr) {
+			Socket->connectToHost(anidbaddr, anidbport);
+		}
+	});
 }
 
 int AniDBApi::CreateSocket()
@@ -495,7 +527,10 @@ int AniDBApi::CreateSocket()
 			return 0;
 		}
 	}
-	Socket->connectToHost(anidbaddr, anidbport);
+	resolveHostAsync();
+	if (m_hostResolved) {
+		Socket->connectToHost(anidbaddr, anidbport);
+	}
 /*	if(Socket->error())
 	{
 		LOG("AniDBApi: " + Socket->errorString());
@@ -2986,6 +3021,13 @@ int AniDBApi::Send(QString str, QString /*msgtype*/, QString tag)
 	// Verify socket is in a valid state before attempting to write
 	// Note: UDP sockets may be in UnconnectedState even when functional
 	// The short-circuit evaluation ensures we don't dereference nullptr
+	if(qgetenv("USAGI_TEST_MODE") != "1" && !m_hostResolved)
+	{
+		// DNS lookup is still in flight - keep the packet queued and retry later
+		resolveHostAsync();
+		LOG("[AniDB] Host not resolved yet - deferring packet send");
+		return 0;
+	}
 	if(Socket == nullptr || !Socket->isValid() || !Socket->isOpen())
 	{
 		QString errorMsg = "[AniDB Error] Socket is not valid or not open for writing";
@@ -3177,39 +3219,36 @@ int AniDBApi::SendPacket()
 std::bitset<2> AniDBApi::LocalIdentify(int size, QString ed2khash)
 {
 	std::bitset<2> ret;
-	QString q = QString("SELECT `fid` FROM `file` WHERE `size` = '%1' AND `ed2k` = '%2'").arg(size).arg(ed2khash);
+	if (!db.isValid() || !db.isOpen()) {
+		return ret;
+	}
+
+	// Single indexed join instead of two scans/queries per file.
 	QSqlQuery query(db);
-	if(!query.exec(q))
+	query.prepare("SELECT f.fid, m.lid FROM `file` f "
+	              "LEFT JOIN `mylist` m ON m.fid = f.fid "
+	              "WHERE f.size = ? AND f.ed2k = ? LIMIT 1");
+	query.addBindValue(size);
+	query.addBindValue(ed2khash);
+	if(!query.exec())
 	{
 		Logger::log("[AniDB LocalIdentify] Database query error: " + query.lastError().text(), __FILE__, __LINE__);
 		return ret;
 	}
-	
-	int fid = 0;
+
 	if(query.next())
 	{
-		fid = query.value(0).toInt();
+		const int fid = query.value(0).toInt();
+		const int lid = query.value(1).toInt();
 		if(fid > 0)
 		{
 			ret[LI_FILE_IN_DB] = 1;  // File exists in local 'file' table
+			if(lid > 0)
+			{
+				ret[LI_FILE_IN_MYLIST] = 1;  // File exists in local 'mylist' table
+			}
 		}
 	}
-	
-	q = QString("SELECT `lid` FROM `mylist` WHERE `fid` = '%1'").arg(fid);
-	if(!query.exec(q))
-	{
-		Logger::log("[AniDB LocalIdentify] Database query error: " + query.lastError().text(), __FILE__, __LINE__);
-		return ret;
-	}
-	
-	if(query.next())
-	{
-		if(query.value(0).toInt() > 0)
-		{
-			ret[LI_FILE_IN_MYLIST] = 1;  // File exists in local 'mylist' table
-		}
-	}
-//	}
 	return ret;
 }
 
@@ -3236,18 +3275,16 @@ QMap<QString, std::bitset<2>> AniDBApi::batchLocalIdentify(const QList<QPair<qin
 		results[key] = std::bitset<2>(); // Initialize with 0,0
 	}
 	
-	// Build a parameterized query to get all file information
-	// We'll use multiple executions with bind values to avoid SQL injection
 	QSqlQuery query(db);
-	query.prepare("SELECT `fid`, `size`, `ed2k` FROM `file` WHERE `size` = ? AND `ed2k` = ?");
-	
-	// Store fids and mark files as in DB
-	QMap<int, QString> fidToKey; // Map fid to our key
+	query.prepare("SELECT f.fid, m.lid FROM `file` f "
+	              "LEFT JOIN `mylist` m ON m.fid = f.fid "
+	              "WHERE f.size = ? AND f.ed2k = ? LIMIT 1");
 	
 	for (const auto& pair : sizeHashPairs)
 	{
-		query.addBindValue(pair.first);  // size
-		query.addBindValue(pair.second); // ed2k hash
+		QString key = QString("%1:%2").arg(pair.first).arg(pair.second);
+		query.bindValue(0, pair.first);
+		query.bindValue(1, pair.second);
 		
 		if (!query.exec())
 		{
@@ -3257,53 +3294,15 @@ QMap<QString, std::bitset<2>> AniDBApi::batchLocalIdentify(const QList<QPair<qin
 		
 		if (query.next())
 		{
-			int fid = query.value(0).toInt();
-			qint64 size = query.value(1).toLongLong();
-			QString ed2k = query.value(2).toString();
-			QString key = QString("%1:%2").arg(size).arg(ed2k);
-			
-			if (fid > 0 && results.contains(key))
+			const int fid = query.value(0).toInt();
+			const int lid = query.value(1).toInt();
+			if (fid > 0)
 			{
 				results[key][LI_FILE_IN_DB] = 1;
-				fidToKey[fid] = key;
-			}
-		}
-	}
-	
-	// Now check mylist for all found fids
-	if (!fidToKey.isEmpty())
-	{
-		QStringList fidPlaceholders;
-		QList<int> fids = fidToKey.keys();
-		for (int i = 0; i < fids.size(); ++i)
-		{
-			fidPlaceholders.append("?");
-		}
-		
-		QString mylistQuery = QString("SELECT `fid`, `lid` FROM `mylist` WHERE `fid` IN (%1)").arg(fidPlaceholders.join(","));
-		query.prepare(mylistQuery);
-		
-		// Bind all fid values
-		for (const int fid : fids)
-		{
-			query.addBindValue(fid);
-		}
-		
-		if (!query.exec())
-		{
-			LOG(QString("Batch LocalIdentify mylist query error: %1").arg(query.lastError().text()));
-			return results;
-		}
-		
-		while (query.next())
-		{
-			int fid = query.value(0).toInt();
-			int lid = query.value(1).toInt();
-			
-			if (lid > 0 && fidToKey.contains(fid))
-			{
-				QString key = fidToKey[fid];
-				results[key][LI_FILE_IN_MYLIST] = 1;
+				if (lid > 0)
+				{
+					results[key][LI_FILE_IN_MYLIST] = 1;
+				}
 			}
 		}
 	}
@@ -3585,6 +3584,39 @@ void AniDBApi::UpdateLocalFileStatus(QString localPath, int status)
 	}
 }
 
+void AniDBApi::batchUpdateLocalFileStatus(const QStringList& localPaths, int status)
+{
+	if (localPaths.isEmpty()) {
+		return;
+	}
+	if (!db.isValid() || !db.isOpen()) {
+		LOG("Database not available, cannot batch update local file status");
+		return;
+	}
+
+	const bool useTransaction = db.transaction();
+	if (!useTransaction) {
+		LOG("Failed to begin transaction for batch status update: " + db.lastError().text());
+	}
+
+	QSqlQuery query(db);
+	query.prepare("UPDATE `local_files` SET `status` = ? WHERE `path` = ?");
+	for (const QString& localPath : localPaths) {
+		query.bindValue(0, status);
+		query.bindValue(1, localPath);
+		if (!query.exec()) {
+			LOG("Failed to update local_files status: " + query.lastError().text());
+		}
+	}
+
+	if (useTransaction) {
+		if (!db.commit()) {
+			LOG("Failed to commit batch status update: " + db.lastError().text());
+			db.rollback();
+		}
+	}
+}
+
 void AniDBApi::UpdateLocalFileBindingStatus(QString localPath, int bindingStatus)
 {
 	// Check if database is valid and open before using it
@@ -3645,6 +3677,12 @@ void AniDBApi::updateLocalFileHash(QString localPath, QString ed2kHash, int stat
 
 void AniDBApi::batchUpdateLocalFileHashes(const QList<QPair<QString, QString>>& pathHashPairs, int status)
 {
+	batchUpdateLocalFileHashesWithSizes(pathHashPairs, QHash<QString, qint64>(), status);
+}
+
+void AniDBApi::batchUpdateLocalFileHashesWithSizes(const QList<QPair<QString, QString>>& pathHashPairs,
+                                                   const QHash<QString, qint64>& fileSizes, int status)
+{
 	// Check if database is valid and open before using it
 	if (!db.isValid() || !db.isOpen())
 	{
@@ -3674,9 +3712,12 @@ void AniDBApi::batchUpdateLocalFileHashes(const QList<QPair<QString, QString>>& 
 	// Batch all updates in a single transaction
 	for (const auto& pair : pathHashPairs)
 	{
-		// Get file size
-		QFileInfo fileInfo(pair.first);
-		qint64 fileSize = fileInfo.exists() ? fileInfo.size() : 0;
+		// Prefer a caller-provided size to avoid re-stat'ing every file.
+		qint64 fileSize = fileSizes.value(pair.first, -1);
+		if (fileSize < 0) {
+			QFileInfo fileInfo(pair.first);
+			fileSize = fileInfo.exists() ? fileInfo.size() : 0;
+		}
 		
 		query.addBindValue(pair.second); // ed2k hash
 		query.addBindValue(fileSize);    // file size
@@ -3797,66 +3838,71 @@ QMap<QString, FileHashInfo> AniDBApi::batchGetLocalFileHashes(const QStringList&
 		return results;
 	}
 	
-	qint64 checkTime = overallTimer.elapsed();
-	LOG(QString("[TIMING] batchGetLocalFileHashes initial checks: %1 ms [anidbapi.cpp]").arg(checkTime));
-	
-	// Build a query with IN clause for batch retrieval
-	QElapsedTimer buildQueryTimer;
-	buildQueryTimer.start();
-	QStringList placeholders;
-	placeholders.reserve(filePaths.size());  // Pre-allocate to avoid reallocations
-	for (int i = 0; i < filePaths.size(); ++i)
-	{
-		placeholders.append("?");
-	}
-	
-	QString queryStr = QString("SELECT `path`, `ed2k_hash`, `status`, `binding_status` FROM `local_files` WHERE `path` IN (%1)")
-	                   .arg(placeholders.join(","));
-	
-	qint64 buildQueryTime = buildQueryTimer.elapsed();
-	LOG(QString("[TIMING] Query string build for %1 paths: %2 ms [anidbapi.cpp]")
-		.arg(filePaths.size()).arg(buildQueryTime));
-	
-	QElapsedTimer prepareTimer;
-	prepareTimer.start();
 	QSqlQuery query(db);
-	query.prepare(queryStr);
-	
-	// Bind all file paths
-	for (const QString& path : filePaths)
+
+	// For large batches the huge IN(...) clause costs more to prepare/bind
+	// (hundreds of ms for 8k+ paths) than simply scanning local_files once.
+	// Small batches still use the indexed IN lookup.
+	static constexpr int FULL_SCAN_THRESHOLD = 500;
+	if (filePaths.size() > FULL_SCAN_THRESHOLD)
 	{
-		query.addBindValue(path);
+		QSet<QString> requested;
+		requested.reserve(filePaths.size() * 2);
+		for (const QString& path : filePaths) {
+			requested.insert(path);
+		}
+
+		const bool ok = query.exec("SELECT `path`, `ed2k_hash`, `status`, `binding_status`, `file_size` FROM `local_files`");
+		if (!ok)
+		{
+			LOG(QString("Batch hash retrieval query failed: %1").arg(query.lastError().text()));
+			return results;
+		}
+
+		while (query.next())
+		{
+			const QString path = query.value(0).toString();
+			if (!requested.contains(path)) {
+				continue;
+			}
+			FileHashInfo info(path, query.value(1).toString(),
+			                  query.value(2).toInt(), query.value(3).toInt(),
+			                  query.value(4).toLongLong());
+			results.insert(path, info);
+		}
 	}
-	qint64 prepareTime = prepareTimer.elapsed();
-	LOG(QString("[TIMING] Query prepare and bind for %1 paths: %2 ms [anidbapi.cpp]")
-		.arg(filePaths.size()).arg(prepareTime));
-	
-	QElapsedTimer execTimer;
-	execTimer.start();
-	if (!query.exec())
+	else
 	{
-		LOG(QString("Batch hash retrieval query failed: %1").arg(query.lastError().text()));
-		return results;
-	}
-	qint64 execTime = execTimer.elapsed();
-	LOG(QString("[TIMING] Query exec for %1 paths: %2 ms [anidbapi.cpp]")
-		.arg(filePaths.size()).arg(execTime));
-	
-	// Process results
-	QElapsedTimer processTimer;
-	processTimer.start();
-	while (query.next())
-	{
-		FileHashInfo info;
-		info.setPath(query.value(0).toString());
-		info.setHash(query.value(1).toString());
-		info.setStatus(query.value(2).toInt());
-		info.setBindingStatus(query.value(3).toInt());
+		QStringList placeholders;
+		placeholders.reserve(filePaths.size());
+		for (int i = 0; i < filePaths.size(); ++i)
+		{
+			placeholders.append("?");
+		}
 		
-		results[info.path()] = info;
+		QString queryStr = QString("SELECT `path`, `ed2k_hash`, `status`, `binding_status`, `file_size` FROM `local_files` WHERE `path` IN (%1)")
+		                   .arg(placeholders.join(","));
+		
+		query.prepare(queryStr);
+		for (const QString& path : filePaths)
+		{
+			query.addBindValue(path);
+		}
+		const bool ok = query.exec();
+		if (!ok)
+		{
+			LOG(QString("Batch hash retrieval query failed: %1").arg(query.lastError().text()));
+			return results;
+		}
+
+		while (query.next())
+		{
+			FileHashInfo info(query.value(0).toString(), query.value(1).toString(),
+			                  query.value(2).toInt(), query.value(3).toInt(),
+			                  query.value(4).toLongLong());
+			results.insert(info.path(), info);
+		}
 	}
-	qint64 processTime = processTimer.elapsed();
-	LOG(QString("[TIMING] Query result processing: %1 ms [anidbapi.cpp]").arg(processTime));
 	
 	qint64 totalTime = overallTimer.elapsed();
 	Logger::log(QString("[TIMING] batchGetLocalFileHashes TOTAL for %1 paths (found %2): %3 ms [anidbapi.cpp]")

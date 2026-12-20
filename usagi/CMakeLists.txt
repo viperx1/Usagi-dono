@@ -72,6 +72,7 @@ set(SOURCES
     src/traysettingsmanager.cpp
     src/deletionlockmanager.cpp
     src/factorweightlearner.cpp
+    src/grouppreferencemanager.cpp
     src/hybriddeletionclassifier.cpp
     src/deletionqueue.cpp
     src/deletionhistorymanager.cpp
@@ -137,6 +138,7 @@ set(HEADERS
     src/deletionhistoryentry.h
     src/deletionlockmanager.h
     src/factorweightlearner.h
+    src/grouppreferencemanager.h
     src/hybriddeletionclassifier.h
     src/deletionqueue.h
     src/deletionhistorymanager.h

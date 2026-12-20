@@ -36,6 +36,13 @@ struct DeletionCandidate {
     int replacementLid  = -1;    ///< Lid of the better alternative (tiers 0-2)
     QString replacementPath;     ///< File path of the replacement
     qint64 fileSize     = 0;     ///< Size of the file in bytes (captured before deletion)
+    int gid             = -1;    ///< AniDB group id for the file
+    QString groupName;           ///< Group name for display/logging
+    QString quality;             ///< AniDB file quality string
+    QString audioLang;           ///< Audio language field
+    QString subLang;             ///< Subtitle language field
+    int state           = 0;     ///< AniDB file state bits
+    QString deletionType;        ///< Optional history deletion_type override
     bool gapProtected = false;
     bool locked       = false;   ///< True if anime or episode is locked
 

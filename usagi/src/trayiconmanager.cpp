@@ -7,6 +7,7 @@ TrayIconManager::TrayIconManager(const QIcon &icon, QObject *parent)
     : QObject(parent)
     , m_trayIcon(nullptr)
     , m_trayIconMenu(nullptr)
+    , m_systemTrayAvailable(QSystemTrayIcon::isSystemTrayAvailable())
     , m_minimizeToTrayEnabled(false)
     , m_closeToTrayEnabled(false)
     , m_startMinimizedEnabled(false)
@@ -14,7 +15,7 @@ TrayIconManager::TrayIconManager(const QIcon &icon, QObject *parent)
     , m_baseIcon(icon)
 {
     // Create tray icon if system tray is available
-    if (QSystemTrayIcon::isSystemTrayAvailable()) {
+    if (m_systemTrayAvailable) {
         createTrayIcon(icon);
     }
     // Note: No logging here since signals have no effect in constructor
@@ -74,7 +75,7 @@ void TrayIconManager::setStartMinimizedEnabled(bool enabled)
 
 bool TrayIconManager::isSystemTrayAvailable() const
 {
-    return QSystemTrayIcon::isSystemTrayAvailable();
+    return m_systemTrayAvailable;
 }
 
 bool TrayIconManager::isTrayIconVisible() const
@@ -85,7 +86,7 @@ bool TrayIconManager::isTrayIconVisible() const
 void TrayIconManager::updateVisibility()
 {
     // Only show tray icon if system tray is available and any tray feature is enabled
-    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+    if (!m_systemTrayAvailable) {
         return;
     }
     
