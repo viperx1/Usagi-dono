@@ -15,9 +15,7 @@
 const QStringList &FactorWeightLearner::factorNames()
 {
     static const QStringList names = {
-        QStringLiteral("anime_rating"),
-        QStringLiteral("size_weighted_distance"),
-        QStringLiteral("group_status"),
+        QStringLiteral("storage_cost"),
         QStringLiteral("watch_recency"),
         QStringLiteral("view_percentage")
     };
@@ -61,9 +59,41 @@ void FactorWeightLearner::ensureTablesExist()
            "deleted_lid INTEGER,"
            "kept_factors TEXT,"
            "deleted_factors TEXT,"
-           "chosen_at INTEGER"
+           "chosen_at INTEGER,"
+           "target_factor TEXT DEFAULT ''"
            ")");
     q.exec("CREATE INDEX IF NOT EXISTS idx_deletion_choices_time ON deletion_choices(chosen_at)");
+
+    // Migrate older databases to single-target choices.
+    bool hasTargetColumn = false;
+    QSqlQuery tableInfo(db);
+    if (tableInfo.exec("PRAGMA table_info(deletion_choices)")) {
+        while (tableInfo.next()) {
+            if (tableInfo.value(1).toString() == QLatin1String("target_factor")) {
+                hasTargetColumn = true;
+                break;
+            }
+        }
+    }
+    if (!hasTargetColumn) {
+        q.exec("ALTER TABLE deletion_choices ADD COLUMN target_factor TEXT DEFAULT ''");
+    }
+
+    // Drop persisted weights for factors that are no longer learnable.
+    const QStringList &names = factorNames();
+    if (!names.isEmpty()) {
+        QStringList placeholders;
+        for (int i = 0; i < names.size(); ++i) {
+            placeholders << QStringLiteral(":f%1").arg(i);
+        }
+        QSqlQuery cleanup(db);
+        cleanup.prepare(QStringLiteral("DELETE FROM deletion_factor_weights WHERE factor NOT IN (%1)")
+                        .arg(placeholders.join(',')));
+        for (int i = 0; i < names.size(); ++i) {
+            cleanup.bindValue(placeholders[i], names[i]);
+        }
+        cleanup.exec();
+    }
 
     loadWeights();
     LOG("FactorWeightLearner: tables ensured");
@@ -111,17 +141,24 @@ double FactorWeightLearner::computeScore(const QMap<QString, double> &normalized
 // ---------------------------------------------------------------------------
 
 void FactorWeightLearner::recordChoice(int keptLid, int deletedLid,
+                                       const QString &targetFactor,
                                        const QMap<QString, double> &keptFactors,
                                        const QMap<QString, double> &deletedFactors)
 {
-    // 1. Adjust weights
-    for (const QString &f : factorNames()) {
-        double diff = keptFactors.value(f, 0.0) - deletedFactors.value(f, 0.0);
-        if (std::abs(diff) < MIN_FACTOR_DIFFERENCE) {
-            continue;
-        }
-        double direction = (diff > 0.0) ? 1.0 : -1.0;
-        adjustWeight(f, LEARNING_RATE * direction);
+    if (!factorNames().contains(targetFactor)) {
+        LOG(QString("FactorWeightLearner: ignored choice with invalid target='%1'").arg(targetFactor));
+        return;
+    }
+
+    // 1. Adjust ONLY the single target factor.
+    const double diff = keptFactors.value(targetFactor, 0.0)
+                      - deletedFactors.value(targetFactor, 0.0);
+    if (std::abs(diff) >= MIN_FACTOR_DIFFERENCE) {
+        const double direction = (diff > 0.0) ? 1.0 : -1.0;
+        adjustWeight(targetFactor, LEARNING_RATE * direction);
+    } else {
+        LOG(QString("FactorWeightLearner: target '%1' diff %2 below threshold; no weight change")
+            .arg(targetFactor).arg(diff, 0, 'f', 4));
     }
 
     // 2. Store choice in history
@@ -134,19 +171,36 @@ void FactorWeightLearner::recordChoice(int keptLid, int deletedLid,
     for (auto it = deletedFactors.constBegin(); it != deletedFactors.constEnd(); ++it)
         deletedObj[it.key()] = it.value();
 
-    q.prepare("INSERT INTO deletion_choices (kept_lid, deleted_lid, kept_factors, deleted_factors, chosen_at) "
-              "VALUES (:kl, :dl, :kf, :df, :ts)");
+    q.prepare("INSERT INTO deletion_choices (kept_lid, deleted_lid, kept_factors, deleted_factors, chosen_at, target_factor) "
+              "VALUES (:kl, :dl, :kf, :df, :ts, :tf)");
     q.bindValue(":kl", keptLid);
     q.bindValue(":dl", deletedLid);
     q.bindValue(":kf", QString::fromUtf8(QJsonDocument(keptObj).toJson(QJsonDocument::Compact)));
     q.bindValue(":df", QString::fromUtf8(QJsonDocument(deletedObj).toJson(QJsonDocument::Compact)));
     q.bindValue(":ts", QDateTime::currentSecsSinceEpoch());
+    q.bindValue(":tf", targetFactor);
     q.exec();
 
     ++m_totalChoices;
     saveWeights();
-    LOG(QString("FactorWeightLearner: recorded choice (kept=%1, deleted=%2, total=%3)")
-        .arg(keptLid).arg(deletedLid).arg(m_totalChoices));
+
+    auto formatMap = [](const QMap<QString, double> &m) {
+        QStringList parts;
+        for (auto it = m.constBegin(); it != m.constEnd(); ++it) {
+            parts << QString("%1=%2").arg(it.key(), QString::number(it.value(), 'f', 4));
+        }
+        return parts.join(",");
+    };
+    QStringList diffParts;
+    for (const QString &f : factorNames()) {
+        diffParts << QString("%1=%2").arg(f, QString::number(
+            keptFactors.value(f, 0.0) - deletedFactors.value(f, 0.0), 'f', 4));
+    }
+    LOG(QString("FactorWeightLearner: recorded choice target=%1 kept=%2 deleted=%3 total=%4 "
+                "keptFactors={%5} deletedFactors={%6} diffs={%7} weightsAfter={%8}")
+        .arg(targetFactor).arg(keptLid).arg(deletedLid).arg(m_totalChoices)
+        .arg(formatMap(keptFactors), formatMap(deletedFactors),
+             diffParts.join(","), formatMap(m_weights)));
     emit weightsUpdated();
 }
 

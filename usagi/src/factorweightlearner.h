@@ -9,8 +9,7 @@
  * @brief Manages learned factor weights and processes A vs B choices.
  *
  * Learnable factors:
- *   anime_rating, size_weighted_distance, group_status,
- *   watch_recency, view_percentage
+ *   storage_cost, watch_recency, view_percentage
  *
  * All weights start at 0.  Each A vs B choice adjusts the weights of
  * factors that meaningfully differ between the two files.
@@ -34,8 +33,9 @@ public:
     // ── Score computation ──
     double computeScore(const QMap<QString, double> &normalizedFactors) const;
 
-    // ── A vs B choice processing ──
+    // ── A vs B choice processing (single target factor) ──
     void recordChoice(int keptLid, int deletedLid,
+                      const QString &targetFactor,
                       const QMap<QString, double> &keptFactors,
                       const QMap<QString, double> &deletedFactors);
 

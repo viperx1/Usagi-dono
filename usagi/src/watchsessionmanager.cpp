@@ -1018,74 +1018,84 @@ int WatchSessionManager::getHigherVersionFileCount(int lid) const
 }
 
 // Helper methods for new marking criteria
-bool WatchSessionManager::matchesPreferredAudioLanguage(int lid) const
+void WatchSessionManager::refreshPreferredLanguageCache() const
 {
-    QString audioLang = getFileAudioLanguage(lid);
-    if (audioLang.isEmpty()) {
-        return false;
-    }
+    m_preferredAudioList.clear();
+    m_preferredSubList.clear();
+    m_preferredCacheValid = true;
     
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isOpen()) {
-        return false;
+        return;
     }
     
     QSqlQuery q(db);
-    q.prepare("SELECT value FROM settings WHERE name = 'preferredAudioLanguages'");
-    if (!q.exec() || !q.next()) {
+    q.prepare("SELECT name, value FROM settings WHERE name IN ('preferredAudioLanguages', 'preferredSubtitleLanguages')");
+    if (!q.exec()) {
+        return;
+    }
+    while (q.next()) {
+        const QString name = q.value(0).toString();
+        const QStringList langs = q.value(1).toString().toLower().split(',', Qt::SkipEmptyParts);
+        if (name == QLatin1String("preferredAudioLanguages")) {
+            m_preferredAudioList = langs;
+        } else if (name == QLatin1String("preferredSubtitleLanguages")) {
+            m_preferredSubList = langs;
+        }
+    }
+}
+
+bool WatchSessionManager::matchesLanguageList(const QString &langValue, const QStringList &prefList) const
+{
+    if (langValue.isEmpty() || prefList.isEmpty()) {
         return false;
     }
     
-    QString preferredLangs = q.value(0).toString().toLower();
-    QStringList prefList = preferredLangs.split(',', Qt::SkipEmptyParts);
-    
-    // lang_dub uses ' as delimiter (e.g. "japanese'english")
-    QStringList fileLangs = audioLang.toLower().trimmed().split('\'', Qt::SkipEmptyParts);
+    // lang_dub/lang_sub use ' as delimiter (e.g. "japanese'english")
+    const QStringList fileLangs = langValue.toLower().trimmed().split('\'', Qt::SkipEmptyParts);
     for (const QString &fileLang : fileLangs) {
-        QString trimmedFileLang = fileLang.trimmed();
+        const QString trimmedFileLang = fileLang.trimmed();
         for (const QString &pref : prefList) {
             if (trimmedFileLang == pref.trimmed()) {
                 return true;
             }
         }
     }
-    
     return false;
+}
+
+bool WatchSessionManager::matchesPreferredAudioLanguageValue(const QString &audioLang) const
+{
+    if (audioLang.isEmpty()) {
+        return false;
+    }
+    if (!m_preferredCacheValid) {
+        refreshPreferredLanguageCache();
+    }
+    return matchesLanguageList(audioLang, m_preferredAudioList);
+}
+
+bool WatchSessionManager::matchesPreferredSubtitleLanguageValue(const QString &subLang) const
+{
+    if (subLang.isEmpty()) {
+        return false;
+    }
+    if (!m_preferredCacheValid) {
+        refreshPreferredLanguageCache();
+    }
+    return matchesLanguageList(subLang, m_preferredSubList);
+}
+
+bool WatchSessionManager::matchesPreferredAudioLanguage(int lid) const
+{
+    QString audioLang = getFileAudioLanguage(lid);
+    return matchesPreferredAudioLanguageValue(audioLang);
 }
 
 bool WatchSessionManager::matchesPreferredSubtitleLanguage(int lid) const
 {
     QString subLang = getFileSubtitleLanguage(lid);
-    if (subLang.isEmpty()) {
-        return false;
-    }
-    
-    QSqlDatabase db = QSqlDatabase::database();
-    if (!db.isOpen()) {
-        return false;
-    }
-    
-    QSqlQuery q(db);
-    q.prepare("SELECT value FROM settings WHERE name = 'preferredSubtitleLanguages'");
-    if (!q.exec() || !q.next()) {
-        return false;
-    }
-    
-    QString preferredLangs = q.value(0).toString().toLower();
-    QStringList prefList = preferredLangs.split(',', Qt::SkipEmptyParts);
-    
-    // lang_sub uses ' as delimiter (e.g. "english'japanese")
-    QStringList fileLangs = subLang.toLower().trimmed().split('\'', Qt::SkipEmptyParts);
-    for (const QString &fileLang : fileLangs) {
-        QString trimmedFileLang = fileLang.trimmed();
-        for (const QString &pref : prefList) {
-            if (trimmedFileLang == pref.trimmed()) {
-                return true;
-            }
-        }
-    }
-    
-    return false;
+    return matchesPreferredSubtitleLanguageValue(subLang);
 }
 
 int WatchSessionManager::getQualityScore(const QString& quality) const

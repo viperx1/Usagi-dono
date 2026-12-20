@@ -4,14 +4,16 @@
 FileHashInfo::FileHashInfo()
     : m_status(0)
     , m_bindingStatus(0)
+    , m_fileSize(-1)
 {
 }
 
-FileHashInfo::FileHashInfo(const QString& path, const QString& hash, int status, int bindingStatus)
+FileHashInfo::FileHashInfo(const QString& path, const QString& hash, int status, int bindingStatus, qint64 fileSize)
     : m_path(path)
     , m_hash(hash)
     , m_status(status)
     , m_bindingStatus(bindingStatus)
+    , m_fileSize(fileSize)
 {
 }
 
@@ -41,6 +43,7 @@ void FileHashInfo::reset()
     m_hash.clear();
     m_status = 0;
     m_bindingStatus = 0;
+    m_fileSize = -1;
 }
 
 bool FileHashInfo::isValidHexHash(const QString& hash)

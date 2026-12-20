@@ -6,6 +6,7 @@
 #include <QString>
 #include <QStringList>
 #include <QSet>
+#include <QHash>
 #include <QTimer>
 #include <QThread>
 #include <QMutex>
@@ -23,7 +24,9 @@ public slots:
     void scan();
     
 signals:
-    void scanComplete(const QStringList &newFiles, const QStringList &deletedFiles);
+    void scanComplete(const QStringList &newFiles, const QStringList &deletedFiles,
+                      const QHash<QString, qint64> &newFileSizes,
+                      const QStringList &directories);
     
 private:
     QString m_directory;
@@ -57,7 +60,9 @@ private slots:
     void onDirectoryChanged(const QString &path);
     void onFileChanged(const QString &path);
     void checkForNewFiles();
-    void onScanComplete(const QStringList &newFiles, const QStringList &deletedFiles);
+    void onScanComplete(const QStringList &newFiles, const QStringList &deletedFiles,
+                        const QHash<QString, qint64> &newFileSizes,
+                        const QStringList &directories);
     
 private:
     QFileSystemWatcher *m_watcher;
@@ -73,7 +78,7 @@ private:
     
     void scanDirectory();
     void loadProcessedFiles();
-    void saveProcessedFile(const QString &filePath);
+    void saveProcessedFiles(const QStringList &filePaths, const QHash<QString, qint64> &fileSizes);
 };
 
 #endif // DIRECTORYWATCHER_H

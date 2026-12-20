@@ -102,6 +102,7 @@ int ed2k::ed2khash(QString filepath)
 		hash.filename = fileinfo.fileName();
 		hash.size = fileinfo.size();
 		hash.hexdigest = HexDigest().c_str();
+		hash.filePath = fileinfo.absoluteFilePath();
 		emit notifyFileHashed(hash);
 		ed2khashstr = QString("ed2k://|file|%1|%2|%3|/").arg(fileinfo.fileName()).arg(fileinfo.size()).arg(HexDigest().c_str());
 		return 1; // ok

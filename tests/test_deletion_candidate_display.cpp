@@ -5,6 +5,7 @@
 #include <QSignalSpy>
 #include "../usagi/src/deletionlockmanager.h"
 #include "../usagi/src/factorweightlearner.h"
+#include "../usagi/src/grouppreferencemanager.h"
 #include "../usagi/src/deletionhistorymanager.h"
 
 /**
@@ -34,12 +35,14 @@ private slots:
 
     // FactorWeightLearner tests
     void testInitialWeightsZero();
+    void testAnimeRatingNotLearnable();
     void testRecordChoiceAdjustsWeights();
     void testComputeScoreWithZeroWeights();
     void testComputeScoreWithNonZeroWeights();
     void testIsTrainedRequires50Choices();
     void testResetAllWeights();
     void testMinFactorDifferenceIgnored();
+    void testGroupPreferenceRanking();
 
     // DeletionHistoryManager tests
     void testRecordAndQueryHistory();
@@ -296,47 +299,70 @@ void TestDeletionCandidateDisplay::testInitialWeightsZero()
     QVERIFY(!learner.isTrained());
 }
 
+void TestDeletionCandidateDisplay::testAnimeRatingNotLearnable()
+{
+    QVERIFY(!FactorWeightLearner::factorNames().contains("anime_rating"));
+    QVERIFY(!FactorWeightLearner::factorNames().contains("size_weighted_distance"));
+    QVERIFY(!FactorWeightLearner::factorNames().contains("group_status"));
+    QVERIFY(!FactorWeightLearner::factorNames().contains("watch_distance"));
+    QCOMPARE(FactorWeightLearner::factorNames().size(), 3);
+
+    FactorWeightLearner learner;
+    learner.ensureTablesExist();
+    QSqlQuery q(QSqlDatabase::database());
+    q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
+           "VALUES ('anime_rating', 0.5, 3)");
+    q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
+           "VALUES ('size_weighted_distance', 0.2, 2)");
+    q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
+           "VALUES ('group_status', 0.4, 1)");
+    q.exec("INSERT OR REPLACE INTO deletion_factor_weights (factor, weight, total_adjustments) "
+           "VALUES ('watch_distance', 0.3, 1)");
+    learner.ensureTablesExist();
+
+    QVERIFY(q.exec("SELECT COUNT(*) FROM deletion_factor_weights "
+                   "WHERE factor IN ('anime_rating', 'size_weighted_distance', "
+                   "'group_status', 'watch_distance')"));
+    QVERIFY(q.next());
+    QCOMPARE(q.value(0).toInt(), 0);
+}
+
 void TestDeletionCandidateDisplay::testRecordChoiceAdjustsWeights()
 {
     FactorWeightLearner learner;
     learner.ensureTablesExist();
 
     QMap<QString, double> keptFactors;
-    keptFactors["anime_rating"]            = 0.9;
-    keptFactors["size_weighted_distance"]   = 0.3;
-    keptFactors["group_status"]            = 1.0;
+    keptFactors["storage_cost"]            = 0.8;
     keptFactors["watch_recency"]           = 0.5;
     keptFactors["view_percentage"]         = 0.8;
 
     QMap<QString, double> deletedFactors;
-    deletedFactors["anime_rating"]            = 0.4;
-    deletedFactors["size_weighted_distance"]   = 0.7;
-    deletedFactors["group_status"]            = 0.0;
-    deletedFactors["watch_recency"]           = 0.5;  // same as kept → no adjustment
+    deletedFactors["storage_cost"]            = 0.3;
+    deletedFactors["watch_recency"]           = 0.5;
     deletedFactors["view_percentage"]         = 0.2;
 
-    learner.recordChoice(1, 2, keptFactors, deletedFactors);
+    // Single target: only storage_cost may change, even though view_percentage differs.
+    learner.recordChoice(1, 2, "storage_cost", keptFactors, deletedFactors);
 
-    // anime_rating: kept > deleted → +0.1
-    QVERIFY(qAbs(learner.getWeight("anime_rating") - 0.1) < 0.001);
-    // size_weighted_distance: kept < deleted → -0.1
-    QVERIFY(qAbs(learner.getWeight("size_weighted_distance") - (-0.1)) < 0.001);
-    // group_status: kept > deleted → +0.1
-    QVERIFY(qAbs(learner.getWeight("group_status") - 0.1) < 0.001);
-    // watch_recency: same → no adjustment
+    QVERIFY(qAbs(learner.getWeight("storage_cost") - 0.1) < 0.001);
     QVERIFY(qAbs(learner.getWeight("watch_recency") - 0.0) < 0.001);
-    // view_percentage: kept > deleted → +0.1
-    QVERIFY(qAbs(learner.getWeight("view_percentage") - 0.1) < 0.001);
-
+    QVERIFY(qAbs(learner.getWeight("view_percentage") - 0.0) < 0.001);
     QCOMPARE(learner.totalChoicesMade(), 1);
+
+    // A second choice targeting another factor adjusts only that factor.
+    learner.recordChoice(3, 4, "view_percentage", keptFactors, deletedFactors);
+    QVERIFY(qAbs(learner.getWeight("storage_cost") - 0.1) < 0.001);
+    QVERIFY(qAbs(learner.getWeight("view_percentage") - 0.1) < 0.001);
+    QCOMPARE(learner.totalChoicesMade(), 2);
 }
 
 void TestDeletionCandidateDisplay::testComputeScoreWithZeroWeights()
 {
     FactorWeightLearner learner;
     QMap<QString, double> factors;
-    factors["anime_rating"] = 0.8;
-    factors["size_weighted_distance"] = 0.5;
+    factors["storage_cost"] = 0.8;
+    factors["watch_recency"] = 0.5;
     QCOMPARE(learner.computeScore(factors), 0.0);
 }
 
@@ -345,27 +371,23 @@ void TestDeletionCandidateDisplay::testComputeScoreWithNonZeroWeights()
     FactorWeightLearner learner;
     learner.ensureTablesExist();
 
-    // Manually set weights through multiple choices that push anime_rating positive
+    // Five choices push storage_cost weight to +0.5.
     QMap<QString, double> kf, df;
-    kf["anime_rating"] = 1.0; kf["size_weighted_distance"] = 0.5;
-    kf["group_status"] = 0.5; kf["watch_recency"] = 0.5; kf["view_percentage"] = 0.5;
-    df["anime_rating"] = 0.0; df["size_weighted_distance"] = 0.5;
-    df["group_status"] = 0.5; df["watch_recency"] = 0.5; df["view_percentage"] = 0.5;
+    kf["storage_cost"] = 1.0; kf["watch_recency"] = 0.5;
+    kf["view_percentage"] = 0.5;
+    df["storage_cost"] = 0.0; df["watch_recency"] = 0.5;
+    df["view_percentage"] = 0.5;
 
-    // 5 choices pushing anime_rating weight to +0.5
     for (int i = 0; i < 5; ++i) {
-        learner.recordChoice(1, 2, kf, df);
+        learner.recordChoice(1, 2, "storage_cost", kf, df);
     }
 
     QMap<QString, double> testFactors;
-    testFactors["anime_rating"] = 0.8;
-    testFactors["size_weighted_distance"] = 0.0;
-    testFactors["group_status"] = 0.0;
+    testFactors["storage_cost"] = 0.8;
     testFactors["watch_recency"] = 0.0;
     testFactors["view_percentage"] = 0.0;
 
     double score = learner.computeScore(testFactors);
-    // weight for anime_rating should be ~0.5, score = 0.5 * 0.8 = 0.4
     QVERIFY(qAbs(score - 0.4) < 0.01);
 }
 
@@ -375,18 +397,16 @@ void TestDeletionCandidateDisplay::testIsTrainedRequires50Choices()
     learner.ensureTablesExist();
 
     QMap<QString, double> kf, df;
-    kf["anime_rating"] = 1.0; df["anime_rating"] = 0.0;
-    kf["size_weighted_distance"] = 0.5; df["size_weighted_distance"] = 0.5;
-    kf["group_status"] = 0.5; df["group_status"] = 0.5;
+    kf["storage_cost"] = 0.8; df["storage_cost"] = 0.2;
     kf["watch_recency"] = 0.5; df["watch_recency"] = 0.5;
     kf["view_percentage"] = 0.5; df["view_percentage"] = 0.5;
 
     for (int i = 0; i < 49; ++i) {
-        learner.recordChoice(1, 2, kf, df);
+        learner.recordChoice(1, 2, "storage_cost", kf, df);
     }
     QVERIFY(!learner.isTrained());
 
-    learner.recordChoice(1, 2, kf, df);
+    learner.recordChoice(1, 2, "storage_cost", kf, df);
     QVERIFY(learner.isTrained());
     QCOMPARE(learner.totalChoicesMade(), 50);
 }
@@ -397,14 +417,12 @@ void TestDeletionCandidateDisplay::testResetAllWeights()
     learner.ensureTablesExist();
 
     QMap<QString, double> kf, df;
-    kf["anime_rating"] = 1.0; df["anime_rating"] = 0.0;
-    kf["size_weighted_distance"] = 0.5; df["size_weighted_distance"] = 0.5;
-    kf["group_status"] = 0.5; df["group_status"] = 0.5;
+    kf["storage_cost"] = 0.8; df["storage_cost"] = 0.2;
     kf["watch_recency"] = 0.5; df["watch_recency"] = 0.5;
     kf["view_percentage"] = 0.5; df["view_percentage"] = 0.5;
 
-    learner.recordChoice(1, 2, kf, df);
-    QVERIFY(learner.getWeight("anime_rating") != 0.0);
+    learner.recordChoice(1, 2, "storage_cost", kf, df);
+    QVERIFY(learner.getWeight("storage_cost") != 0.0);
 
     learner.resetAllWeights();
     for (const QString &f : FactorWeightLearner::factorNames()) {
@@ -420,17 +438,37 @@ void TestDeletionCandidateDisplay::testMinFactorDifferenceIgnored()
 
     QMap<QString, double> kf, df;
     // All factors differ by less than MIN_FACTOR_DIFFERENCE (0.01)
-    kf["anime_rating"] = 0.500; df["anime_rating"] = 0.505;
-    kf["size_weighted_distance"] = 0.5; df["size_weighted_distance"] = 0.5;
-    kf["group_status"] = 0.5; df["group_status"] = 0.5;
+    kf["storage_cost"] = 0.500; df["storage_cost"] = 0.505;
     kf["watch_recency"] = 0.5; df["watch_recency"] = 0.5;
     kf["view_percentage"] = 0.5; df["view_percentage"] = 0.5;
 
-    learner.recordChoice(1, 2, kf, df);
-    // No weight should have changed
+    learner.recordChoice(1, 2, "storage_cost", kf, df);
     for (const QString &f : FactorWeightLearner::factorNames()) {
         QCOMPARE(learner.getWeight(f), 0.0);
     }
+}
+
+void TestDeletionCandidateDisplay::testGroupPreferenceRanking()
+{
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+
+    QVERIFY(prefs.recordPreference(10, 20)); // 10 > 20
+    QVERIFY(prefs.recordPreference(20, 30)); // 20 > 30
+    QVERIFY(prefs.isHigher(10, 20));
+    QVERIFY(prefs.isHigher(20, 30));
+    QVERIFY(prefs.isHigher(10, 30));       // transitive
+    QVERIFY(!prefs.isHigher(30, 10));
+    QVERIFY(prefs.hasPreference(30, 10));
+
+    // Latest explicit choice overrides a conflicting path.
+    QVERIFY(prefs.recordPreference(30, 10)); // 30 > 10
+    QVERIFY(prefs.isHigher(30, 10));
+    QVERIFY(!prefs.isHigher(10, 30));
+
+    prefs.clearPreferences();
+    QVERIFY(!prefs.hasPreference(10, 20));
 }
 
 // ===================================================================

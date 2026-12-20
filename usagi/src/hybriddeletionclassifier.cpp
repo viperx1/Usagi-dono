@@ -6,6 +6,7 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QSqlError>
+#include <QRegularExpression>
 #include <cmath>
 
 HybridDeletionClassifier::HybridDeletionClassifier(
@@ -24,12 +25,86 @@ HybridDeletionClassifier::HybridDeletionClassifier(
 // Public API
 // ---------------------------------------------------------------------------
 
+namespace {
+int fileVersionFromState(int state)
+{
+    if (state & 32) return 5;
+    if (state & 16) return 4;
+    if (state & 8) return 3;
+    if (state & 4) return 2;
+    return 1;
+}
+
+int parseEpisodeNumber(const QString &epno)
+{
+    static const QRegularExpression numericEp("(\\d+)");
+    const QRegularExpressionMatch match = numericEp.match(epno);
+    if (!match.hasMatch()) return 0;
+    return match.captured(1).toInt();
+}
+}
+
+void HybridDeletionClassifier::refreshCaches() const
+{
+    m_sessionManager.refreshPreferredLanguageCache();
+
+    // Preload all local files once so tier checks can look up alternatives in
+    // memory instead of issuing several queries per classified file.
+    m_episodeAlternatives.clear();
+    m_watchDistanceRows.clear();
+    m_watchAverageBySession.clear();
+    m_bulkCacheValid = true;
+
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isValid() || !db.isOpen()) {
+        return;
+    }
+    QSqlQuery q(db);
+    if (!q.exec("SELECT m.lid, m.eid, lf.path, f.state, f.quality, f.lang_dub, f.lang_sub "
+                "FROM mylist m "
+                "JOIN local_files lf ON lf.id = m.local_file "
+                "LEFT JOIN file f ON f.fid = m.fid "
+                "WHERE lf.path IS NOT NULL")) {
+        return;
+    }
+    while (q.next()) {
+        EpisodeAlternative alt;
+        alt.lid       = q.value(0).toInt();
+        alt.path      = q.value(2).toString();
+        alt.state     = q.value(3).toInt();
+        alt.quality   = q.value(4).toString();
+        alt.audioLang = q.value(5).toString();
+        alt.subLang   = q.value(6).toString();
+        m_episodeAlternatives[q.value(1).toInt()].append(alt);
+    }
+
+    // Preload all local file episode positions for per-chain watch-distance averages.
+    QSqlQuery posQ(db);
+    if (posQ.exec("SELECT m.aid, e.epno "
+                  "FROM mylist m "
+                  "JOIN local_files lf ON lf.id = m.local_file "
+                  "LEFT JOIN episode e ON e.eid = m.eid "
+                  "WHERE lf.path IS NOT NULL AND lf.path != '' AND m.state != 3")) {
+        while (posQ.next()) {
+            const int aid = posQ.value(0).toInt();
+            const int episode = parseEpisodeNumber(posQ.value(1).toString());
+            if (aid > 0 && episode > 0) {
+                m_watchDistanceRows.append(qMakePair(aid, episode));
+            }
+        }
+    }
+}
+
 DeletionCandidate HybridDeletionClassifier::classify(int lid) const
 {
+    if (!m_bulkCacheValid) {
+        refreshCaches();
+    }
+
     DeletionCandidate c;
     c.lid = lid;
 
-    // Fetch basic metadata once
+    // Fetch all metadata needed for classification in a single query.
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isValid()) {
         LOG(QString("HybridDeletionClassifier::classify() ERROR: default db connection INVALID for lid=%1").arg(lid));
@@ -45,10 +120,16 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     }
 
     QSqlQuery q(db);
-    q.prepare("SELECT m.aid, m.eid, lf.path, a.nameromaji "
+    q.prepare("SELECT m.aid, m.eid, lf.path, a.nameromaji, "
+              "m.deletion_locked, a.hidden, m.viewed, "
+              "f.fid, f.state, f.quality, f.lang_dub, f.lang_sub, "
+              "f.gid, g.name, f.size, e.epno "
               "FROM mylist m "
               "LEFT JOIN local_files lf ON lf.id = m.local_file "
               "LEFT JOIN anime a ON a.aid = m.aid "
+              "LEFT JOIN file f ON f.fid = m.fid "
+              "LEFT JOIN `group` g ON g.gid = f.gid "
+              "LEFT JOIN episode e ON e.eid = m.eid "
               "WHERE m.lid = :lid");
     q.bindValue(":lid", lid);
     if (!q.exec() || !q.next()) {
@@ -62,9 +143,43 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     c.eid       = q.value(1).toInt();
     c.filePath  = q.value(2).toString();
     c.animeName = q.value(3).toString();
+    const int deletionLocked = q.value(4).toInt();
+    const int hidden         = q.value(5).toInt();
+    const int viewed         = q.value(6).toInt();
+    const bool hasFile       = !q.value(7).isNull();
+    const int state          = q.value(8).toInt();
+    const QString quality    = q.value(9).toString();
+    const QString audioLang  = q.value(10).toString();
+    const QString subLang    = q.value(11).toString();
+    const int gid            = q.value(12).toInt();
+    const QString groupName  = q.value(13).toString();
+    const qint64 fileSize    = q.value(14).toLongLong();
+    const QString epno       = q.value(15).toString();
+
+    c.gid        = gid;
+    c.groupName  = groupName;
+    c.quality    = quality;
+    c.audioLang  = audioLang;
+    c.subLang    = subLang;
+    c.state      = state;
+    c.fileSize   = fileSize;
+    auto attachMeta = [&c](DeletionCandidate cand) {
+        cand.aid       = c.aid;
+        cand.eid       = c.eid;
+        cand.filePath  = c.filePath;
+        cand.animeName = c.animeName;
+        cand.gid       = c.gid;
+        cand.groupName = c.groupName;
+        cand.quality   = c.quality;
+        cand.audioLang = c.audioLang;
+        cand.subLang   = c.subLang;
+        cand.state     = c.state;
+        cand.fileSize  = c.fileSize;
+        return cand;
+    };
 
     // ── Absolute protections ──
-    if (m_lockManager.isFileLocked(lid)) {
+    if (deletionLocked > 0) {
         c.tier   = DeletionTier::PROTECTED;
         c.locked = true;
         c.reason = m_lockManager.isAnimeLocked(c.aid)
@@ -77,38 +192,42 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     // (called externally by DeletionQueue before acting on a candidate)
 
     // ── Tier 0: hidden anime ──
-    DeletionCandidate th = classifyHiddenAnime(lid);
-    if (th.tier == DeletionTier::HIDDEN_ANIME) {
-        th.aid = c.aid; th.eid = c.eid; th.filePath = c.filePath; th.animeName = c.animeName;
-        return th;
+    if (hidden == 1) {
+        c.tier = DeletionTier::HIDDEN_ANIME;
+        c.learnedScore = 0.0;
+        c.reason = "Hidden anime";
+        return c;
     }
 
     // ── Tier 1: superseded revision ──
-    DeletionCandidate t0 = classifyTier0(lid);
-    if (t0.tier == DeletionTier::SUPERSEDED_REVISION) {
-        t0.aid = c.aid; t0.eid = c.eid; t0.filePath = c.filePath; t0.animeName = c.animeName;
-        return t0;
+    if (hasFile) {
+        DeletionCandidate t0 = classifyTier0(lid, c.eid, state);
+        if (t0.tier == DeletionTier::SUPERSEDED_REVISION) {
+            return attachMeta(t0);
+        }
     }
 
     // ── Tier 2: low-quality duplicate ──
-    DeletionCandidate t1 = classifyTier1(lid);
-    if (t1.tier == DeletionTier::LOW_QUALITY_DUPLICATE) {
-        t1.aid = c.aid; t1.eid = c.eid; t1.filePath = c.filePath; t1.animeName = c.animeName;
-        return t1;
+    if (hasFile) {
+        DeletionCandidate t1 = classifyTier1(lid, c.eid, viewed, quality);
+        if (t1.tier == DeletionTier::LOW_QUALITY_DUPLICATE) {
+            return attachMeta(t1);
+        }
     }
 
     // ── Tier 3: language mismatch ──
-    DeletionCandidate t2 = classifyTier2(lid);
+    DeletionCandidate t2 = classifyTier2(lid, c.eid, audioLang, subLang);
     if (t2.tier == DeletionTier::LANGUAGE_MISMATCH) {
-        t2.aid = c.aid; t2.eid = c.eid; t2.filePath = c.filePath; t2.animeName = c.animeName;
-        return t2;
+        return attachMeta(t2);
     }
 
-    // ── Tier 4: learned preference ──
-    if (isEligibleForDeletion(lid)) {
-        DeletionCandidate t3 = classifyTier3(lid);
-        t3.aid = c.aid; t3.eid = c.eid; t3.filePath = c.filePath; t3.animeName = c.animeName;
-        return t3;
+    // ── Tier 4: learned preference (plus procedural score contributions) ──
+    if (viewed > 0) {
+        DeletionCandidate t3 = classifyTier3(
+            lid,
+            computeStorageCost(fileSize),
+            computeWatchDistanceInfo(c.aid, epno));
+        return attachMeta(t3);
     }
 
     // ── Protected ──
@@ -117,42 +236,84 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     return c;
 }
 
-QMap<QString, double> HybridDeletionClassifier::normalizeFactors(int lid) const
+HybridDeletionClassifier::WatchDistanceInfo
+HybridDeletionClassifier::computeWatchDistanceInfo(int aid, const QString &epno) const
+{
+    WatchDistanceInfo info;
+    if (aid <= 0 || epno.isEmpty()) {
+        return info;
+    }
+    const int episodeNumber = parseEpisodeNumber(epno);
+    if (episodeNumber <= 0) {
+        return info;
+    }
+
+    const auto [sessionAid, requestedOffset, sessionOffset] =
+        m_sessionManager.findActiveSessionInSeriesChain(aid);
+    if (sessionAid <= 0) {
+        return info;
+    }
+    const int currentEpisode = m_sessionManager.getCurrentSessionEpisode(sessionAid);
+    if (currentEpisode <= 0) {
+        return info;
+    }
+
+    if (!m_watchAverageBySession.contains(sessionAid)) {
+        const QList<int> chain = m_sessionManager.getSeriesChain(sessionAid);
+        QHash<int, int> offsets;
+        int offset = 0;
+        for (int chainAid : chain) {
+            offsets.insert(chainAid, offset);
+            offset += m_sessionManager.getTotalEpisodesForAnime(chainAid);
+        }
+
+        const int sessionGlobalEpisode = offsets.value(sessionAid, sessionOffset) + currentEpisode;
+        double sum = 0.0;
+        int count = 0;
+        for (const auto &row : m_watchDistanceRows) {
+            if (!offsets.contains(row.first)) continue;
+            const int fileGlobalEpisode = offsets.value(row.first) + row.second;
+            sum += std::abs(fileGlobalEpisode - sessionGlobalEpisode);
+            ++count;
+        }
+        m_watchAverageBySession.insert(sessionAid, count > 0 ? (sum / count) : 0.0);
+    }
+
+    const double average = m_watchAverageBySession.value(sessionAid, 0.0);
+    const int fileGlobalEpisode = requestedOffset + episodeNumber;
+    const int sessionGlobalEpisode = sessionOffset + currentEpisode;
+    const int distance = std::abs(fileGlobalEpisode - sessionGlobalEpisode);
+    const double excess = qMax(0.0, static_cast<double>(distance) - average);
+    const double normalizedExcess =
+        qMin(1.0, excess / qMax(1.0, average));
+
+    info.known = true;
+    info.distance = distance;
+    info.average = average;
+    info.penalty = WATCH_DISTANCE_FIXED_WEIGHT * normalizedExcess;
+    return info;
+}
+
+double HybridDeletionClassifier::computeStorageCost(qint64 fileSize) const
+{
+    if (fileSize <= 0) {
+        return NEUTRAL_FACTOR_VALUE;
+    }
+    // Log-scale size relative to a fixed global reference, inverted so the
+    // factor follows the common convention: higher = cheaper to keep.
+    const double normalizedSize =
+        std::log1p(static_cast<double>(fileSize)) /
+        std::log1p(static_cast<double>(STORAGE_COST_REFERENCE_BYTES));
+    return qBound(0.0, 1.0 - normalizedSize, 1.0);
+}
+
+QMap<QString, double> HybridDeletionClassifier::buildFactors(double storageCost) const
 {
     QMap<QString, double> factors;
-    QSqlDatabase db = QSqlDatabase::database();
-    QSqlQuery q(db);
 
-    // anime_rating: AniDB rating / 1000 → 0.0–1.0
-    q.prepare("SELECT a.rating FROM mylist m JOIN anime a ON a.aid = m.aid WHERE m.lid = :lid");
-    q.bindValue(":lid", lid);
-    if (q.exec() && q.next()) {
-        int rating = q.value(0).toInt();
-        factors["anime_rating"] = qBound(0.0, rating / 1000.0, 1.0);
-    } else {
-        factors["anime_rating"] = 0.5;
-    }
-
-    // size_weighted_distance: simplified — use episode distance × file size,
-    // normalized to 0-1 with per-anime max.
-    // For now: use a placeholder 0.5 (full implementation needs session context).
-    factors["size_weighted_distance"] = 0.5;
-
-    // group_status: active=1.0, stalled=0.5, disbanded=0.0
-    q.prepare("SELECT g.status FROM mylist m "
-              "JOIN file f ON f.fid = m.fid "
-              "LEFT JOIN anidb_groups g ON g.gid = f.gid "
-              "WHERE m.lid = :lid");
-    q.bindValue(":lid", lid);
-    if (q.exec() && q.next()) {
-        int status = q.value(0).toInt();
-        if (status == 1) factors["group_status"] = 1.0;       // ongoing/active
-        else if (status == 2) factors["group_status"] = 0.5;   // stalled
-        else if (status == 3) factors["group_status"] = 0.0;   // disbanded
-        else factors["group_status"] = 0.5;
-    } else {
-        factors["group_status"] = 0.5;
-    }
+    // storage_cost: inverted global log-size scale, higher = smaller file
+    // (cheaper to keep); 0.5 when size is unknown.
+    factors["storage_cost"] = qBound(0.0, storageCost, 1.0);
 
     // watch_recency: placeholder 0.5 (full implementation needs watch timestamps)
     factors["watch_recency"] = 0.5;
@@ -163,71 +324,44 @@ QMap<QString, double> HybridDeletionClassifier::normalizeFactors(int lid) const
     return factors;
 }
 
-// ---------------------------------------------------------------------------
-// Tier 0: hidden anime
-// ---------------------------------------------------------------------------
-
-DeletionCandidate HybridDeletionClassifier::classifyHiddenAnime(int lid) const
+QMap<QString, double> HybridDeletionClassifier::normalizeFactors(int lid) const
 {
-    DeletionCandidate c;
-    c.lid = lid;
-
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
-    q.prepare("SELECT a.hidden FROM mylist m JOIN anime a ON a.aid = m.aid WHERE m.lid = :lid");
+    q.prepare("SELECT f.size FROM mylist m "
+              "LEFT JOIN file f ON f.fid = m.fid "
+              "WHERE m.lid = :lid");
     q.bindValue(":lid", lid);
-    if (q.exec() && q.next() && q.value(0).toInt() == 1) {
-        c.tier = DeletionTier::HIDDEN_ANIME;
-        c.learnedScore = 0.0;
-        c.reason = "Hidden anime";
+    if (q.exec() && q.next()) {
+        const qint64 fileSize = q.value(0).toLongLong();
+        return buildFactors(computeStorageCost(fileSize));
     }
-    return c;
+    return buildFactors(NEUTRAL_FACTOR_VALUE);
 }
 
 // ---------------------------------------------------------------------------
 // Tier 1: superseded revision
 // ---------------------------------------------------------------------------
 
-DeletionCandidate HybridDeletionClassifier::classifyTier0(int lid) const
+DeletionCandidate HybridDeletionClassifier::classifyTier0(int lid, int eid, int state) const
 {
     DeletionCandidate c;
     c.lid = lid;
 
-    QSqlDatabase db = QSqlDatabase::database();
-    QSqlQuery q(db);
-    q.prepare("SELECT m.eid, f.state FROM mylist m JOIN file f ON f.fid = m.fid WHERE m.lid = :lid");
-    q.bindValue(":lid", lid);
-    if (!q.exec() || !q.next()) return c;
-    int eid = q.value(0).toInt();
-    int state = q.value(1).toInt();
-
-    int version = 1;
-    if (state & 32) version = 5;
-    else if (state & 16) version = 4;
-    else if (state & 8) version = 3;
-    else if (state & 4) version = 2;
-
-    q.prepare("SELECT m2.lid, lf.path FROM mylist m2 "
-              "JOIN file f2 ON f2.fid = m2.fid "
-              "JOIN local_files lf ON lf.id = m2.local_file "
-              "WHERE m2.eid = :eid AND m2.lid != :lid AND lf.path IS NOT NULL "
-              "AND ((f2.state & 32) > 0 AND :v < 5 "
-              "  OR (f2.state & 16) > 0 AND :v2 < 4 "
-              "  OR (f2.state & 8) > 0  AND :v3 < 3 "
-              "  OR (f2.state & 4) > 0  AND :v4 < 2) "
-              "LIMIT 1");
-    q.bindValue(":eid", eid);
-    q.bindValue(":lid", lid);
-    q.bindValue(":v", version);
-    q.bindValue(":v2", version);
-    q.bindValue(":v3", version);
-    q.bindValue(":v4", version);
-    if (q.exec() && q.next()) {
-        c.tier = DeletionTier::SUPERSEDED_REVISION;
-        c.replacementLid  = q.value(0).toInt();
-        c.replacementPath = q.value(1).toString();
-        c.reason = "Superseded by newer local revision";
-        c.learnedScore = 0.0;
+    const int version = fileVersionFromState(state);
+    const auto alternatives = m_episodeAlternatives.value(eid);
+    for (const EpisodeAlternative &alt : alternatives) {
+        if (alt.lid == lid) {
+            continue;
+        }
+        if (fileVersionFromState(alt.state) > version) {
+            c.tier = DeletionTier::SUPERSEDED_REVISION;
+            c.replacementLid  = alt.lid;
+            c.replacementPath = alt.path;
+            c.reason = "Superseded by newer local revision";
+            c.learnedScore = 0.0;
+            return c;
+        }
     }
     return c;
 }
@@ -236,41 +370,28 @@ DeletionCandidate HybridDeletionClassifier::classifyTier0(int lid) const
 // Tier 2: low-quality duplicate
 // ---------------------------------------------------------------------------
 
-DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid) const
+DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int viewed,
+                                                          const QString &quality) const
 {
     DeletionCandidate c;
     c.lid = lid;
 
-    QSqlDatabase db = QSqlDatabase::database();
-    QSqlQuery q(db);
-
-    // Check if file is unwatched and a better-quality file exists for the same episode
-    q.prepare("SELECT m.eid, m.viewed, f.quality FROM mylist m "
-              "JOIN file f ON f.fid = m.fid WHERE m.lid = :lid");
-    q.bindValue(":lid", lid);
-    if (!q.exec() || !q.next()) return c;
-    int eid = q.value(0).toInt();
-    int viewed = q.value(1).toInt();
-    QString quality = q.value(2).toString();
-
     if (viewed > 0) return c;  // Watched files don't qualify for T1
 
     // Check for higher-quality local file for the same episode
-    q.prepare("SELECT m2.lid, lf.path FROM mylist m2 "
-              "JOIN file f2 ON f2.fid = m2.fid "
-              "JOIN local_files lf ON lf.id = m2.local_file "
-              "WHERE m2.eid = :eid AND m2.lid != :lid AND lf.path IS NOT NULL "
-              "AND f2.quality > :q "
-              "LIMIT 1");
-    q.bindValue(":eid", eid);
-    q.bindValue(":lid", lid);
-    q.bindValue(":q", quality);
-    if (q.exec() && q.next()) {
-        c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
-        c.replacementLid  = q.value(0).toInt();
-        c.replacementPath = q.value(1).toString();
-        c.reason = QString("Lower quality duplicate (quality: %1)").arg(quality);
-        c.learnedScore = 0.0;
+    const auto alternatives = m_episodeAlternatives.value(eid);
+    for (const EpisodeAlternative &alt : alternatives) {
+        if (alt.lid == lid) {
+            continue;
+        }
+        if (alt.quality > quality) {
+            c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
+            c.replacementLid  = alt.lid;
+            c.replacementPath = alt.path;
+            c.reason = QString("Lower quality duplicate (quality: %1)").arg(quality);
+            c.learnedScore = 0.0;
+            return c;
+        }
     }
     return c;
 }
@@ -279,63 +400,46 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid) const
 // Tier 3: language mismatch
 // ---------------------------------------------------------------------------
 
-DeletionCandidate HybridDeletionClassifier::classifyTier2(int lid) const
+DeletionCandidate HybridDeletionClassifier::classifyTier2(int lid, int eid,
+                                                          const QString &audioLang,
+                                                          const QString &subLang) const
 {
     DeletionCandidate c;
     c.lid = lid;
 
     // Check if file doesn't match audio/subtitle preferences AND a better alternative exists.
-    bool audioMatch = m_sessionManager.matchesPreferredAudioLanguage(lid);
-    bool subMatch   = m_sessionManager.matchesPreferredSubtitleLanguage(lid);
+    bool audioMatch = m_sessionManager.matchesPreferredAudioLanguageValue(audioLang);
+    bool subMatch   = m_sessionManager.matchesPreferredSubtitleLanguageValue(subLang);
 
     if (audioMatch && subMatch) return c;
 
-    QString myAudio = m_sessionManager.getFileAudioLanguage(lid);
-    QString mySub   = m_sessionManager.getFileSubtitleLanguage(lid);
-
     LOG(QString("[T2] lid=%1 audioMatch=%2 subMatch=%3 dub='%4' sub='%5'")
-        .arg(lid).arg(audioMatch).arg(subMatch).arg(myAudio, mySub));
+        .arg(lid).arg(audioMatch).arg(subMatch).arg(audioLang, subLang));
 
     // Check if a better-matching alternative exists for the same episode
-    QSqlDatabase db = QSqlDatabase::database();
-    if (!db.isValid() || !db.isOpen()) {
-        LOG(QString("[T2] lid=%1 ERROR: db not available (valid=%2 open=%3)")
-            .arg(lid).arg(db.isValid()).arg(db.isOpen()));
-        return c;
-    }
-    QSqlQuery q(db);
-    q.prepare("SELECT m2.lid, lf.path FROM mylist m2 "
-              "JOIN local_files lf ON lf.id = m2.local_file "
-              "WHERE m2.eid = (SELECT eid FROM mylist WHERE lid = :lid) "
-              "AND m2.lid != :lid2 AND lf.path IS NOT NULL");
-    q.bindValue(":lid", lid);
-    q.bindValue(":lid2", lid);
-    if (!q.exec()) {
-        LOG(QString("[T2] lid=%1 alternative query failed: %2").arg(lid).arg(q.lastError().text()));
-        return c;
-    }
-
-    while (q.next()) {
-        int altLid = q.value(0).toInt();
-        bool altAudio = m_sessionManager.matchesPreferredAudioLanguage(altLid);
-        bool altSub   = m_sessionManager.matchesPreferredSubtitleLanguage(altLid);
+    const auto alternatives = m_episodeAlternatives.value(eid);
+    for (const EpisodeAlternative &alt : alternatives) {
+        if (alt.lid == lid) {
+            continue;
+        }
+        const QString &altAudioLang = alt.audioLang;
+        const QString &altSubLang   = alt.subLang;
+        bool altAudio = m_sessionManager.matchesPreferredAudioLanguageValue(altAudioLang);
+        bool altSub   = m_sessionManager.matchesPreferredSubtitleLanguageValue(altSubLang);
         // Alternative is better if it matches at least as well and better on at least one
         if ((altAudio || !audioMatch) && (altSub || !subMatch)
             && (altAudio > audioMatch || altSub > subMatch)) {
             c.tier = DeletionTier::LANGUAGE_MISMATCH;
-            c.replacementLid  = altLid;
-            c.replacementPath = q.value(1).toString();
+            c.replacementLid  = alt.lid;
+            c.replacementPath = alt.path;
             c.learnedScore = 0.0;
-
-            QString altAudioLang = m_sessionManager.getFileAudioLanguage(altLid);
-            QString altSubLang   = m_sessionManager.getFileSubtitleLanguage(altLid);
 
             QStringList parts;
             if (!audioMatch)
-                parts << QString("dub: %1 → %2").arg(myAudio.isEmpty() ? "none" : myAudio,
+                parts << QString("dub: %1 → %2").arg(audioLang.isEmpty() ? "none" : audioLang,
                                                        altAudioLang.isEmpty() ? "none" : altAudioLang);
             if (!subMatch)
-                parts << QString("sub: %1 → %2").arg(mySub.isEmpty() ? "none" : mySub,
+                parts << QString("sub: %1 → %2").arg(subLang.isEmpty() ? "none" : subLang,
                                                        altSubLang.isEmpty() ? "none" : altSubLang);
             c.reason = QString("Language mismatch (%1)").arg(parts.join(", "));
             return c;
@@ -348,31 +452,25 @@ DeletionCandidate HybridDeletionClassifier::classifyTier2(int lid) const
 // Tier 4: learned preference
 // ---------------------------------------------------------------------------
 
-DeletionCandidate HybridDeletionClassifier::classifyTier3(int lid) const
+DeletionCandidate HybridDeletionClassifier::classifyTier3(
+        int lid,
+        double storageCost,
+        const WatchDistanceInfo &watchInfo) const
 {
     DeletionCandidate c;
     c.lid = lid;
     c.tier = DeletionTier::LEARNED_PREFERENCE;
-    c.factorValues = normalizeFactors(lid);
-    c.learnedScore = m_learner.computeScore(c.factorValues);
-    c.reason = QString("Score: %1").arg(c.learnedScore, 0, 'f', 2);
+    c.factorValues = buildFactors(storageCost);
+    const double learnedScore = m_learner.computeScore(c.factorValues);
+    c.learnedScore = learnedScore - watchInfo.penalty;
+    if (watchInfo.known) {
+        c.reason = QString("Score: %1 (watch distance: %2 eps, chain avg %3, penalty -%4)")
+            .arg(c.learnedScore, 0, 'f', 2)
+            .arg(watchInfo.distance)
+            .arg(watchInfo.average, 0, 'f', 1)
+            .arg(watchInfo.penalty, 0, 'f', 2);
+    } else {
+        c.reason = QString("Score: %1").arg(c.learnedScore, 0, 'f', 2);
+    }
     return c;
-}
-
-// ---------------------------------------------------------------------------
-// Eligibility check (simplified)
-// ---------------------------------------------------------------------------
-
-bool HybridDeletionClassifier::isEligibleForDeletion(int lid) const
-{
-    QSqlDatabase db = QSqlDatabase::database();
-    QSqlQuery q(db);
-    q.prepare("SELECT m.viewed FROM mylist m WHERE m.lid = :lid");
-    q.bindValue(":lid", lid);
-    if (!q.exec() || !q.next()) return false;
-    int viewed = q.value(0).toInt();
-
-    // For now: watched files and files far from current session are eligible.
-    // Full session-distance logic would be added with per-chain session migration.
-    return viewed > 0;
 }

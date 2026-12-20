@@ -1273,6 +1273,15 @@ void MyListCardManager::onPosterDownloadFinished(QNetworkReply *reply)
                     .arg(aid).arg(q.lastError().text()));
             }
         }
+        // Keep the lazy poster cache in sync so recreated cards still show the poster
+        {
+            QMutexLocker locker(&m_mutex);
+            auto it = m_cardCreationDataCache.find(aid);
+            if (it != m_cardCreationDataCache.end()) {
+                it->posterData = imageData;
+                it->posterLoaded = true;
+            }
+        }
         
         emit cardUpdated(aid);
         LOG(QString("[MyListCardManager] Updated poster for aid=%1").arg(aid));
@@ -1378,6 +1387,42 @@ void MyListCardManager::updateCardAiredDates(AnimeCard* card, const QString& sta
     }
 }
 
+QByteArray MyListCardManager::getPosterData(int aid)
+{
+    {
+        QMutexLocker locker(&m_mutex);
+        auto it = m_cardCreationDataCache.find(aid);
+        if (it == m_cardCreationDataCache.end()) {
+            return QByteArray();
+        }
+        if (it->posterLoaded) {
+            return it->posterData;
+        }
+    }
+
+    // Not loaded yet - fetch just this anime's poster from the database
+    QByteArray posterData;
+    QSqlDatabase db = QSqlDatabase::database();
+    if (db.isOpen()) {
+        QSqlQuery q(db);
+        q.prepare("SELECT poster_image FROM anime WHERE aid = ?");
+        q.addBindValue(aid);
+        if (q.exec() && q.next()) {
+            posterData = q.value(0).toByteArray();
+        }
+    }
+
+    {
+        QMutexLocker locker(&m_mutex);
+        auto it = m_cardCreationDataCache.find(aid);
+        if (it != m_cardCreationDataCache.end()) {
+            it->posterData = posterData;
+            it->posterLoaded = true;
+        }
+    }
+    return posterData;
+}
+
 AnimeCard* MyListCardManager::createCard(int aid)
 {
     // Wait for ALL data to be ready before creating cards
@@ -1439,10 +1484,11 @@ AnimeCard* MyListCardManager::createCard(int aid)
         card->setRating(data.rating);
     }
     
-    // Load poster asynchronously
-    if (!data.posterData.isEmpty()) {
+    // Load poster asynchronously (lazily fetched from the database on first use)
+    QByteArray posterData = getPosterData(aid);
+    if (!posterData.isEmpty()) {
         // Defer poster loading to avoid blocking
-        QByteArray posterDataCopy = data.posterData; // Copy for lambda capture
+        QByteArray posterDataCopy = posterData; // Copy for lambda capture
         QMetaObject::invokeMethod(this, [card, posterDataCopy]() {
             QPixmap poster;
             if (poster.loadFromData(posterDataCopy)) {
@@ -1556,9 +1602,10 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
     if (!data.rating.isEmpty())
         card->setRating(data.rating);
 
-    if (!data.posterData.isEmpty()) {
+    QByteArray posterData = getPosterData(aid);
+    if (!posterData.isEmpty()) {
         QPixmap poster;
-        if (poster.loadFromData(data.posterData))
+        if (poster.loadFromData(posterData))
             card->setPoster(poster);
     }
 
@@ -1649,6 +1696,16 @@ void MyListCardManager::updateCardFromDatabase(int aid)
         card->setRating(rating);
     }
     
+    // Keep the lazy poster cache in sync with the fresh database value
+    {
+        QMutexLocker locker(&m_mutex);
+        auto it = m_cardCreationDataCache.find(aid);
+        if (it != m_cardCreationDataCache.end()) {
+            it->posterData = posterData;
+            it->posterLoaded = true;
+        }
+    }
+
     // Update poster if available
     if (!posterData.isEmpty()) {
         QPixmap poster;
@@ -2034,9 +2091,12 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
     
     // Step 1: Load anime basic data and titles
     qint64 step1Start = timer.elapsed();
+    // Note: poster_image is deliberately NOT selected here. Poster blobs are large
+    // (tens of MB in total for big collections) and are loaded lazily via getPosterData()
+    // only for cards that are actually created/visible.
     QString animeQuery = QString("SELECT a.aid, a.nameromaji, a.nameenglish, a.eptotal, "
                                 "at.title as anime_title, "
-                                "a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
+                                "a.typename, a.startdate, a.enddate, a.picname, a.category, "
                                 "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, a.hidden, a.is_18_restricted, "
                                 "a.relaidlist, a.relaidtype "
                                 "FROM anime a "
@@ -2057,15 +2117,14 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
             data.startDate = q.value(6).toString();
             data.endDate = q.value(7).toString();
             data.picname = q.value(8).toString();
-            data.posterData = q.value(9).toByteArray();
-            data.category = q.value(10).toString();
-            data.rating = q.value(11).toString();
-            data.tagNameList = q.value(12).toString();
-            data.tagIdList = q.value(13).toString();
-            data.tagWeightList = q.value(14).toString();
-            data.isHidden = q.value(15).toInt() == 1;
-            data.is18Restricted = q.value(16).toInt() == 1;
-            data.setRelations(q.value(17).toString(), q.value(18).toString());
+            data.category = q.value(9).toString();
+            data.rating = q.value(10).toString();
+            data.tagNameList = q.value(11).toString();
+            data.tagIdList = q.value(12).toString();
+            data.tagWeightList = q.value(13).toString();
+            data.isHidden = q.value(14).toInt() == 1;
+            data.is18Restricted = q.value(15).toInt() == 1;
+            data.setRelations(q.value(16).toString(), q.value(17).toString());
             data.hasData = true;
         }
     }
@@ -2346,7 +2405,7 @@ void MyListCardManager::preloadRelationDataForChainExpansion(const QList<int>& b
     
     QString query = QString("SELECT a.aid, a.nameromaji, a.nameenglish, a.eptotal, "
                             "at.title as anime_title, "
-                            "a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
+                            "a.typename, a.startdate, a.enddate, a.picname, a.category, "
                             "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, a.hidden, a.is_18_restricted, "
                             "a.relaidlist, a.relaidtype "
                             "FROM anime a "
@@ -2369,15 +2428,14 @@ void MyListCardManager::preloadRelationDataForChainExpansion(const QList<int>& b
             data.startDate = q.value(6).toString();
             data.endDate = q.value(7).toString();
             data.picname = q.value(8).toString();
-            data.posterData = q.value(9).toByteArray();
-            data.category = q.value(10).toString();
-            data.rating = q.value(11).toString();
-            data.tagNameList = q.value(12).toString();
-            data.tagIdList = q.value(13).toString();
-            data.tagWeightList = q.value(14).toString();
-            data.isHidden = q.value(15).toInt() == 1;
-            data.is18Restricted = q.value(16).toInt() == 1;
-            data.setRelations(q.value(17).toString(), q.value(18).toString());
+            data.category = q.value(9).toString();
+            data.rating = q.value(10).toString();
+            data.tagNameList = q.value(11).toString();
+            data.tagIdList = q.value(12).toString();
+            data.tagWeightList = q.value(13).toString();
+            data.isHidden = q.value(14).toInt() == 1;
+            data.is18Restricted = q.value(15).toInt() == 1;
+            data.setRelations(q.value(16).toString(), q.value(17).toString());
             data.hasData = true;
         }
     }

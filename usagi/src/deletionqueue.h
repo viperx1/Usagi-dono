@@ -4,7 +4,28 @@
 #include <QObject>
 #include <QList>
 #include <QPair>
+#include <QString>
 #include "deletioncandidate.h"
+#include "grouppreferencemanager.h"
+
+/**
+ * @brief Description of the pending A vs B choice.
+ *
+ * target is:
+ *   - a factor name       -> isolated single-factor weighted choice
+ *   - "group_preference"  -> explicit same-episode group preference
+ *   - empty               -> single confirmation with no training
+ */
+struct DeletionChoicePrompt {
+    DeletionCandidate a;
+    DeletionCandidate b;
+    QString target;
+    QString reason;
+
+    bool hasSecond() const { return a.lid > 0 && b.lid > 0; }
+    bool isWeightedFactor() const;
+    bool isGroupPreference() const;
+};
 
 class HybridDeletionClassifier;
 class DeletionLockManager;
@@ -48,10 +69,13 @@ public:
     /// Total number of local files classified in the last rebuild.
     int totalClassified() const { return m_totalClassified; }
 
-    /// True if the top candidate requires user input (A vs B).
+    /// True if the top candidate requires user input (A vs B or confirmation).
     bool needsUserChoice() const;
 
-    /// The A vs B pair (top two Tier-3 candidates).
+    /// The current choice prompt (isolated A/B pair or single confirmation).
+    DeletionChoicePrompt getChoice() const;
+
+    /// Compatibility helper: returns the prompt's A/B candidates.
     QPair<DeletionCandidate, DeletionCandidate> getAvsBPair() const;
 
     // ── Lock actions (delegates + rebuilds) ──
@@ -60,8 +84,11 @@ public:
     void lockEpisode(int eid);
     void unlockEpisode(int eid);
 
-    /// Process an A vs B user choice (deletes file + updates weights).
-    void recordChoice(int keptLid, int deletedLid);
+    /// Normalized factor values for a lid (used for logging/learning).
+    QMap<QString, double> factorsFor(int lid) const;
+
+    /// Process an A vs B user choice for the given target.
+    void recordChoice(int keptLid, int deletedLid, const QString &target);
 
 signals:
     void queueRebuilt();
@@ -75,6 +102,17 @@ private:
     HybridDeletionClassifier &m_classifier;
     DeletionLockManager &m_lockManager;
     FactorWeightLearner &m_learner;
+    GroupPreferenceManager m_groupPreferences;
 };
+
+inline bool DeletionChoicePrompt::isWeightedFactor() const
+{
+    return !target.isEmpty() && target != QLatin1String("group_preference");
+}
+
+inline bool DeletionChoicePrompt::isGroupPreference() const
+{
+    return target == QLatin1String("group_preference");
+}
 
 #endif // DELETIONQUEUE_H

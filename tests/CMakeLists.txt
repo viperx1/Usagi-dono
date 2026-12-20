@@ -78,18 +78,155 @@ function(skip_automoc_for_usagi_sources target_name)
     endforeach()
 endfunction()
 
-# Test 1: Hash functions test
-set(HASH_TEST_SOURCES
-    test_hash.cpp
+# ==========================================================
+# SHARED TEST CORE LIBRARY
+# ==========================================================
+# Many test executables used to recompile the same 15-40 usagi sources
+# (and their Q_OBJECT moc files) independently. Compile them once as a
+# static library and let the test targets link against it. Static archive
+# members are only pulled in when referenced, so tests stay lightweight.
+set(USAGI_TEST_CORE_SOURCES
     ../usagi/src/hash/md4.cpp
     ../usagi/src/hash/ed2k.cpp
     ../usagi/src/logger.cpp
-)
-
-set(HASH_TEST_HEADERS
+    ../usagi/src/mask.cpp
+    ../usagi/src/anidbapi.cpp
+    ../usagi/src/anidbapi_settings.cpp
+    ../usagi/src/Qt-AES-master/qaesencryption.cpp
+    ../usagi/src/anidbanimeinfo.cpp
+    ../usagi/src/anidbfileinfo.cpp
+    ../usagi/src/anidbepisodeinfo.cpp
+    ../usagi/src/anidbgroupinfo.cpp
+    ../usagi/src/applicationsettings.cpp
+    ../usagi/src/truncatedresponseinfo.cpp
+    ../usagi/src/replywaiter.cpp
+    ../usagi/src/filehashinfo.cpp
+    ../usagi/src/crashlog.cpp
+    ../usagi/src/epno.cpp
+    ../usagi/src/aired.cpp
+    ../usagi/src/directorywatcher.cpp
+    ../usagi/src/hasherthread.cpp
+    ../usagi/src/myanidbapi.cpp
+    ../usagi/src/hasherthreadpool.cpp
+    ../usagi/src/mylistcardmanager.cpp
+    ../usagi/src/animecard.cpp
+    ../usagi/src/flowlayout.cpp
+    ../usagi/src/virtualflowlayout.cpp
+    ../usagi/src/playbuttondelegate.cpp
+    ../usagi/src/watchsessionmanager.cpp
+    ../usagi/src/watchchunkmanager.cpp
+    ../usagi/src/sessioninfo.cpp
+    ../usagi/src/animestats.cpp
+    ../usagi/src/cachedanimedata.cpp
+    ../usagi/src/taginfo.cpp
+    ../usagi/src/cardfileinfo.cpp
+    ../usagi/src/cardepisodeinfo.cpp
+    ../usagi/src/relationdata.cpp
+    ../usagi/src/animechain.cpp
+    ../usagi/src/animemetadatacache.cpp
+    ../usagi/src/animefilter.cpp
+    ../usagi/src/hashercoordinator.cpp
+    ../usagi/src/hashingtask.cpp
+    ../usagi/src/progresstracker.cpp
+    ../usagi/src/deletionlockmanager.cpp
+    ../usagi/src/factorweightlearner.cpp
+    ../usagi/src/grouppreferencemanager.cpp
+    ../usagi/src/deletionhistorymanager.cpp
+    ../usagi/src/deletionlock.h
+    ../usagi/src/deletioncandidate.h
+    ../usagi/src/deletionhistoryentry.h
     ../usagi/src/hash/md4.h
     ../usagi/src/hash/ed2k.h
     ../usagi/src/logger.h
+    ../usagi/src/mask.h
+    ../usagi/src/anidbapi.h
+    ../usagi/src/Qt-AES-master/qaesencryption.h
+    ../usagi/src/anidbanimeinfo.h
+    ../usagi/src/anidbfileinfo.h
+    ../usagi/src/anidbepisodeinfo.h
+    ../usagi/src/anidbgroupinfo.h
+    ../usagi/src/applicationsettings.h
+    ../usagi/src/crashlog.h
+    ../usagi/src/directorywatcher.h
+    ../usagi/src/hasherthread.h
+    ../usagi/src/main.h
+    ../usagi/src/hasherthreadpool.h
+    ../usagi/src/mylistcardmanager.h
+    ../usagi/src/animecard.h
+    ../usagi/src/flowlayout.h
+    ../usagi/src/virtualflowlayout.h
+    ../usagi/src/playbuttondelegate.h
+    ../usagi/src/epno.h
+    ../usagi/src/aired.h
+    ../usagi/src/watchsessionmanager.h
+    ../usagi/src/watchchunkmanager.h
+    ../usagi/src/sessioninfo.h
+    ../usagi/src/animechain.h
+    ../usagi/src/animestats.h
+    ../usagi/src/cachedanimedata.h
+    ../usagi/src/taginfo.h
+    ../usagi/src/cardfileinfo.h
+    ../usagi/src/cardepisodeinfo.h
+    ../usagi/src/relationdata.h
+    ../usagi/src/hashercoordinator.h
+    ../usagi/src/deletionlockmanager.h
+    ../usagi/src/factorweightlearner.h
+    ../usagi/src/grouppreferencemanager.h
+    ../usagi/src/deletionhistorymanager.h
+    ../usagi/src/deletionlock.h
+    ../usagi/src/deletionhistoryentry.h
+)
+
+set(USAGI_TEST_CORE_HEADERS ${USAGI_TEST_CORE_SOURCES})
+list(FILTER USAGI_TEST_CORE_HEADERS INCLUDE REGEX "\\.h$")
+list(FILTER USAGI_TEST_CORE_SOURCES EXCLUDE REGEX "\\.h$")
+
+# Generate moc sources explicitly for the shared core once instead of letting
+# every test target autogen/moc the same headers.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src)
+qt6_wrap_cpp(USAGI_TEST_CORE_MOC_SOURCES ${USAGI_TEST_CORE_HEADERS})
+
+add_library(usagi_test_core STATIC
+    ${USAGI_TEST_CORE_SOURCES}
+    ${USAGI_TEST_CORE_HEADERS}
+    ${USAGI_TEST_CORE_MOC_SOURCES}
+)
+set_target_properties(usagi_test_core PROPERTIES AUTOMOC OFF)
+
+target_compile_definitions(usagi_test_core PUBLIC CRYPTOPP_DEBUG=0 QT_SHARED)
+target_include_directories(usagi_test_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src
+)
+
+target_link_libraries(usagi_test_core PUBLIC
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Network
+    Qt6::Sql
+    Qt6::Test
+    z
+)
+
+if(WIN32)
+    target_link_libraries(usagi_test_core PUBLIC dbghelp)
+endif()
+
+# Unity builds can speed up the remaining test targets that compile more than
+# one translation unit. QTest sources are excluded from unity batches below
+# because they include generated .moc files at the end of the file.
+option(USAGI_TESTS_UNITY_BUILD "Enable CMake unity builds for test targets" ON)
+if(USAGI_TESTS_UNITY_BUILD)
+    set(CMAKE_UNITY_BUILD ON)
+    set(CMAKE_UNITY_BUILD_BATCH_SIZE 16)
+endif()
+
+# Test 1: Hash functions test
+set(HASH_TEST_SOURCES
+    test_hash.cpp
+)
+
+set(HASH_TEST_HEADERS
 )
 
 add_executable(test_hash ${HASH_TEST_SOURCES} ${HASH_TEST_HEADERS})
@@ -117,11 +254,9 @@ add_test(NAME test_hash COMMAND test_hash -v2)
 # Test 2: Mask byte order test
 set(MASK_TEST_SOURCES
     test_mask.cpp
-    ../usagi/src/mask.cpp
 )
 
 set(MASK_TEST_HEADERS
-    ../usagi/src/mask.h
 )
 
 add_executable(test_mask ${MASK_TEST_SOURCES} ${MASK_TEST_HEADERS})
@@ -148,35 +283,9 @@ add_test(NAME test_mask COMMAND test_mask -v2)
 # Test 3: ANIME mask parsing test
 set(ANIME_MASK_PARSING_TEST_SOURCES
     test_anime_mask_parsing.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(ANIME_MASK_PARSING_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/mask.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_anime_mask_parsing ${ANIME_MASK_PARSING_TEST_SOURCES} ${ANIME_MASK_PARSING_TEST_HEADERS})
@@ -209,11 +318,9 @@ add_test(NAME test_anime_mask_parsing COMMAND test_anime_mask_parsing -v2)
 # Test 4: Crash log encoding test
 set(CRASHLOG_TEST_SOURCES
     test_crashlog.cpp
-    ../usagi/src/crashlog.cpp
 )
 
 set(CRASHLOG_TEST_HEADERS
-    ../usagi/src/crashlog.h
 )
 
 add_executable(test_crashlog ${CRASHLOG_TEST_SOURCES} ${CRASHLOG_TEST_HEADERS})
@@ -245,36 +352,11 @@ add_test(NAME test_crashlog COMMAND test_crashlog -v2)
 # Test 3: AniDB API command format tests
 set(ANIDBAPI_TEST_SOURCES
     test_anidbapi.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(ANIDBAPI_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_anidbapi ${ANIDBAPI_TEST_SOURCES} ${ANIDBAPI_TEST_HEADERS})
@@ -307,36 +389,11 @@ add_test(NAME test_anidbapi COMMAND test_anidbapi -v2)
 # Test 4: Compression support tests
 set(COMPRESSION_TEST_SOURCES
     test_compression.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(COMPRESSION_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_compression ${COMPRESSION_TEST_SOURCES} ${COMPRESSION_TEST_HEADERS})
@@ -370,36 +427,11 @@ add_test(NAME test_compression COMMAND test_compression -v2)
 # Test: AniDB Timeout and Retry tests
 set(TIMEOUT_RETRY_TEST_SOURCES
     test_anidb_timeout_retry.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(TIMEOUT_RETRY_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_anidb_timeout_retry ${TIMEOUT_RETRY_TEST_SOURCES} ${TIMEOUT_RETRY_TEST_HEADERS})
@@ -432,36 +464,11 @@ add_test(NAME test_anidb_timeout_retry COMMAND test_anidb_timeout_retry -v2)
 # Test 4: Anime titles import tests
 set(ANIME_TITLES_TEST_SOURCES
     test_anime_titles.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(ANIME_TITLES_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_anime_titles ${ANIME_TITLES_TEST_SOURCES} ${ANIME_TITLES_TEST_HEADERS})
@@ -547,7 +554,7 @@ endif()
 add_test(NAME test_export_template_verification COMMAND test_export_template_verification -v2)
 
 # Test 8: Episode number type (epno)
-add_executable(test_epno test_epno.cpp ../usagi/src/epno.cpp ../usagi/src/logger.cpp ../usagi/src/logger.h)
+add_executable(test_epno test_epno.cpp)
 skip_automoc_for_usagi_sources(test_epno)
 
 target_link_libraries(test_epno PRIVATE
@@ -569,7 +576,7 @@ endif()
 add_test(NAME test_epno COMMAND test_epno -v2)
 
 # Test for file version extraction from AniDB state bits
-add_executable(test_file_version_extraction test_file_version_extraction.cpp ../usagi/src/logger.cpp ../usagi/src/logger.h)
+add_executable(test_file_version_extraction test_file_version_extraction.cpp)
 skip_automoc_for_usagi_sources(test_file_version_extraction)
 
 target_link_libraries(test_file_version_extraction PRIVATE
@@ -647,7 +654,7 @@ endif()
 add_test(NAME test_evangelion_ha_fix COMMAND test_evangelion_ha_fix -v2)
 
 # Test 12: Aired date type
-add_executable(test_aired test_aired.cpp ../usagi/src/aired.cpp ../usagi/src/logger.cpp ../usagi/src/logger.h)
+add_executable(test_aired test_aired.cpp)
 skip_automoc_for_usagi_sources(test_aired)
 
 target_link_libraries(test_aired PRIVATE
@@ -669,7 +676,7 @@ endif()
 add_test(NAME test_aired COMMAND test_aired -v2)
 
 # Test 13: MyList Type and Aired columns integration
-add_executable(test_mylist_type_aired test_mylist_type_aired.cpp ../usagi/src/aired.cpp ../usagi/src/logger.cpp ../usagi/src/logger.h)
+add_executable(test_mylist_type_aired test_mylist_type_aired.cpp)
 skip_automoc_for_usagi_sources(test_mylist_type_aired)
 
 target_link_libraries(test_mylist_type_aired PRIVATE
@@ -692,7 +699,7 @@ endif()
 add_test(NAME test_mylist_type_aired COMMAND test_mylist_type_aired -v2)
 
 # Test 14: Mylist columns fix test (Type and Aired columns)
-add_executable(test_mylist_columns_fix test_mylist_columns_fix.cpp ../usagi/src/aired.cpp ../usagi/src/logger.cpp ../usagi/src/logger.h)
+add_executable(test_mylist_columns_fix test_mylist_columns_fix.cpp)
 skip_automoc_for_usagi_sources(test_mylist_columns_fix)
 
 target_link_libraries(test_mylist_columns_fix PRIVATE
@@ -715,7 +722,7 @@ endif()
 add_test(NAME test_mylist_columns_fix COMMAND test_mylist_columns_fix -v2)
 
 # Test 15: MyList aired sorting
-add_executable(test_mylist_aired_sorting test_mylist_aired_sorting.cpp ../usagi/src/aired.cpp ../usagi/src/logger.cpp ../usagi/src/logger.h)
+add_executable(test_mylist_aired_sorting test_mylist_aired_sorting.cpp)
 skip_automoc_for_usagi_sources(test_mylist_aired_sorting)
 
 target_link_libraries(test_mylist_aired_sorting PRIVATE
@@ -737,7 +744,7 @@ endif()
 add_test(NAME test_mylist_aired_sorting COMMAND test_mylist_aired_sorting -v2)
 
 # Test 16: Directory watcher
-add_executable(test_directorywatcher test_directorywatcher.cpp ../usagi/src/directorywatcher.cpp ../usagi/src/directorywatcher.h ../usagi/src/logger.cpp ../usagi/src/logger.h)
+add_executable(test_directorywatcher test_directorywatcher.cpp)
 skip_automoc_for_usagi_sources(test_directorywatcher)
 
 # Link Qt libraries
@@ -762,36 +769,11 @@ add_test(NAME test_directorywatcher COMMAND test_directorywatcher -v2)
 # Test 17: Hash storage with ed2k_hash column
 set(HASH_STORAGE_TEST_SOURCES
     test_hash_storage.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(HASH_STORAGE_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_hash_storage ${HASH_STORAGE_TEST_SOURCES} ${HASH_STORAGE_TEST_HEADERS})
@@ -825,11 +807,9 @@ add_test(NAME test_hash_storage COMMAND test_hash_storage -v2)
 # Test 18: Logger unified logging system
 set(LOGGER_TEST_SOURCES
     test_logger.cpp
-    ../usagi/src/logger.cpp
 )
 
 set(LOGGER_TEST_HEADERS
-    ../usagi/src/logger.h
 )
 
 add_executable(test_logger ${LOGGER_TEST_SOURCES} ${LOGGER_TEST_HEADERS})
@@ -859,36 +839,11 @@ add_test(NAME test_logger COMMAND test_logger -v2)
 # Test 19: Hash reuse functionality
 set(HASH_REUSE_TEST_SOURCES
     test_hash_reuse.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(HASH_REUSE_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_hash_reuse ${HASH_REUSE_TEST_SOURCES} ${HASH_REUSE_TEST_HEADERS})
@@ -921,36 +876,11 @@ add_test(NAME test_hash_reuse COMMAND test_hash_reuse -v2)
 # Test 20: Batch LocalIdentify functionality
 set(BATCH_LOCALIDENTIFY_TEST_SOURCES
     test_batch_localidentify.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(BATCH_LOCALIDENTIFY_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_batch_localidentify ${BATCH_LOCALIDENTIFY_TEST_SOURCES} ${BATCH_LOCALIDENTIFY_TEST_HEADERS})
@@ -983,36 +913,11 @@ add_test(NAME test_batch_localidentify COMMAND test_batch_localidentify -v2)
 # Test 21: Hash duplicate reuse functionality
 set(HASH_DUPLICATE_REUSE_TEST_SOURCES
     test_hash_duplicate_reuse.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(HASH_DUPLICATE_REUSE_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_hash_duplicate_reuse ${HASH_DUPLICATE_REUSE_TEST_SOURCES} ${HASH_DUPLICATE_REUSE_TEST_HEADERS})
@@ -1063,36 +968,11 @@ add_test(NAME test_database_validation COMMAND test_database_validation -v2)
 # Test 23: Thread safety for getLocalFileHash
 set(THREAD_SAFETY_TEST_SOURCES
     test_thread_safety.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(THREAD_SAFETY_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_thread_safety ${THREAD_SAFETY_TEST_SOURCES} ${THREAD_SAFETY_TEST_HEADERS})
@@ -1125,36 +1005,11 @@ add_test(NAME test_thread_safety COMMAND test_thread_safety -v2)
 # Test 24: Immediate identification after hashing
 set(IMMEDIATE_IDENTIFICATION_TEST_SOURCES
     test_immediate_identification.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(IMMEDIATE_IDENTIFICATION_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_immediate_identification ${IMMEDIATE_IDENTIFICATION_TEST_SOURCES} ${IMMEDIATE_IDENTIFICATION_TEST_HEADERS})
@@ -1187,36 +1042,11 @@ add_test(NAME test_immediate_identification COMMAND test_immediate_identificatio
 # Test: Batch hash retrieval functionality
 set(BATCH_HASH_RETRIEVAL_TEST_SOURCES
     test_batch_hash_retrieval.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(BATCH_HASH_RETRIEVAL_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_batch_hash_retrieval ${BATCH_HASH_RETRIEVAL_TEST_SOURCES} ${BATCH_HASH_RETRIEVAL_TEST_HEADERS})
@@ -1249,36 +1079,11 @@ add_test(NAME test_batch_hash_retrieval COMMAND test_batch_hash_retrieval -v2)
 # Test 25: UI freeze fix for pre-hashed files
 set(UI_FREEZE_FIX_TEST_SOURCES
     test_ui_freeze_fix.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(UI_FREEZE_FIX_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_ui_freeze_fix ${UI_FREEZE_FIX_TEST_SOURCES} ${UI_FREEZE_FIX_TEST_HEADERS})
@@ -1311,38 +1116,9 @@ add_test(NAME test_ui_freeze_fix COMMAND test_ui_freeze_fix -v2)
 # Test 26: HasherThread runs in separate thread
 set(HASHER_THREAD_TEST_SOURCES
     test_hasher_thread.cpp
-    ../usagi/src/hasherthread.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/myanidbapi.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(HASHER_THREAD_TEST_HEADERS
-    ../usagi/src/hasherthread.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/anidbapi.h
-    ../usagi/src/main.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_hasher_thread ${HASHER_THREAD_TEST_SOURCES} ${HASHER_THREAD_TEST_HEADERS})
@@ -1379,40 +1155,9 @@ add_test(NAME test_hasher_thread COMMAND test_hasher_thread -v2)
 # Test: HasherThreadPool multithreading
 set(HASHER_THREADPOOL_TEST_SOURCES
     test_hasher_threadpool.cpp
-    ../usagi/src/hasherthread.cpp
-    ../usagi/src/hasherthreadpool.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/myanidbapi.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(HASHER_THREADPOOL_TEST_HEADERS
-    ../usagi/src/hasherthread.h
-    ../usagi/src/hasherthreadpool.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/anidbapi.h
-    ../usagi/src/main.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_hasher_threadpool ${HASHER_THREADPOOL_TEST_SOURCES} ${HASHER_THREADPOOL_TEST_HEADERS})
@@ -1458,40 +1203,9 @@ add_test(NAME test_hasher_threadpool COMMAND test_hasher_threadpool -v2)
 # Test: Stop non-blocking behavior (UI freeze fix)
 set(STOP_NON_BLOCKING_TEST_SOURCES
     test_stop_non_blocking.cpp
-    ../usagi/src/hasherthread.cpp
-    ../usagi/src/hasherthreadpool.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/myanidbapi.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(STOP_NON_BLOCKING_TEST_HEADERS
-    ../usagi/src/hasherthread.h
-    ../usagi/src/hasherthreadpool.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/anidbapi.h
-    ../usagi/src/main.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_stop_non_blocking ${STOP_NON_BLOCKING_TEST_SOURCES} ${STOP_NON_BLOCKING_TEST_HEADERS})
@@ -1526,36 +1240,11 @@ add_test(NAME test_stop_non_blocking COMMAND test_stop_non_blocking -v2)
 # Test: Truncated API response handling
 set(TRUNCATED_RESPONSE_TEST_SOURCES
     test_truncated_response.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(TRUNCATED_RESPONSE_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_truncated_response ${TRUNCATED_RESPONSE_TEST_SOURCES} ${TRUNCATED_RESPONSE_TEST_HEADERS})
@@ -1589,36 +1278,11 @@ add_test(NAME test_truncated_response COMMAND test_truncated_response -v2)
 # Test: API optimization (ban handling and database checks)
 set(API_OPTIMIZATION_TEST_SOURCES
     test_api_optimization.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(API_OPTIMIZATION_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_api_optimization ${API_OPTIMIZATION_TEST_SOURCES} ${API_OPTIMIZATION_TEST_HEADERS})
@@ -1651,70 +1315,9 @@ add_test(NAME test_api_optimization COMMAND test_api_optimization -v2)
 # Test: MyListCardManager test
 set(MYLISTCARDMANAGER_TEST_SOURCES
     test_mylistcardmanager.cpp
-    ../usagi/src/mylistcardmanager.cpp
-    ../usagi/src/animecard.cpp
-    ../usagi/src/flowlayout.cpp
-    ../usagi/src/virtualflowlayout.cpp
-    ../usagi/src/playbuttondelegate.cpp
-    ../usagi/src/epno.cpp
-    ../usagi/src/aired.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/myanidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/watchsessionmanager.cpp
-    ../usagi/src/watchchunkmanager.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/sessioninfo.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
-    ../usagi/src/animestats.cpp
-    ../usagi/src/cachedanimedata.cpp
-    ../usagi/src/taginfo.cpp
-    ../usagi/src/cardfileinfo.cpp
-    ../usagi/src/cardepisodeinfo.cpp
-    ../usagi/src/relationdata.cpp
-    ../usagi/src/animechain.cpp
 )
 
 set(MYLISTCARDMANAGER_TEST_HEADERS
-    ../usagi/src/mylistcardmanager.h
-    ../usagi/src/animecard.h
-    ../usagi/src/flowlayout.h
-    ../usagi/src/virtualflowlayout.h
-    ../usagi/src/playbuttondelegate.h
-    ../usagi/src/epno.h
-    ../usagi/src/aired.h
-    ../usagi/src/anidbapi.h
-    ../usagi/src/main.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
-    ../usagi/src/watchsessionmanager.h
-    ../usagi/src/watchchunkmanager.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
-    ../usagi/src/sessioninfo.h
-    ../usagi/src/animechain.h
-    ../usagi/src/animestats.h
-    ../usagi/src/cachedanimedata.h
-    ../usagi/src/taginfo.h
-    ../usagi/src/cardfileinfo.h
-    ../usagi/src/cardepisodeinfo.h
-    ../usagi/src/relationdata.h
 )
 
 add_executable(test_mylistcardmanager ${MYLISTCARDMANAGER_TEST_SOURCES} ${MYLISTCARDMANAGER_TEST_HEADERS})
@@ -1783,13 +1386,9 @@ add_test(NAME test_background_loading COMMAND test_background_loading -v2)
 # Test: WatchChunkManager test
 set(WATCHCHUNKMANAGER_TEST_SOURCES
     test_watchchunkmanager.cpp
-    ../usagi/src/watchchunkmanager.cpp
-    ../usagi/src/logger.cpp
 )
 
 set(WATCHCHUNKMANAGER_TEST_HEADERS
-    ../usagi/src/watchchunkmanager.h
-    ../usagi/src/logger.h
 )
 
 add_executable(test_watchchunkmanager ${WATCHCHUNKMANAGER_TEST_SOURCES} ${WATCHCHUNKMANAGER_TEST_HEADERS})
@@ -1820,11 +1419,9 @@ add_test(NAME test_watchchunkmanager COMMAND test_watchchunkmanager -v2)
 # Test: Unknown files persistence test
 set(UNKNOWN_FILES_PERSISTENCE_TEST_SOURCES
     test_unknown_files_persistence.cpp
-    ../usagi/src/logger.cpp
 )
 
 set(UNKNOWN_FILES_PERSISTENCE_TEST_HEADERS
-    ../usagi/src/logger.h
 )
 
 add_executable(test_unknown_files_persistence ${UNKNOWN_FILES_PERSISTENCE_TEST_SOURCES} ${UNKNOWN_FILES_PERSISTENCE_TEST_HEADERS})
@@ -1855,15 +1452,9 @@ add_test(NAME test_unknown_files_persistence COMMAND test_unknown_files_persiste
 # Test: WatchSessionManager test
 set(WATCHSESSIONMANAGER_TEST_SOURCES
     test_watchsessionmanager.cpp
-    ../usagi/src/watchsessionmanager.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/sessioninfo.cpp
 )
 
 set(WATCHSESSIONMANAGER_TEST_HEADERS
-    ../usagi/src/watchsessionmanager.h
-    ../usagi/src/logger.h
-    ../usagi/src/sessioninfo.h
 )
 
 add_executable(test_watchsessionmanager ${WATCHSESSIONMANAGER_TEST_SOURCES} ${WATCHSESSIONMANAGER_TEST_HEADERS})
@@ -1895,35 +1486,11 @@ add_test(NAME test_watchsessionmanager COMMAND test_watchsessionmanager -v2)
 # ==========================================================
 set(DUPLICATE_DETECTION_TEST_SOURCES
     test_duplicate_detection.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(DUPLICATE_DETECTION_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_duplicate_detection ${DUPLICATE_DETECTION_TEST_SOURCES} ${DUPLICATE_DETECTION_TEST_HEADERS})
@@ -1957,41 +1524,11 @@ add_test(NAME test_duplicate_detection COMMAND test_duplicate_detection -v2)
 # ==========================================================
 set(BITRATE_PREFERENCES_TEST_SOURCES
     test_bitrate_preferences.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/watchsessionmanager.cpp
-    ../usagi/src/watchchunkmanager.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
 
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/sessioninfo.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
 )
 
 set(BITRATE_PREFERENCES_TEST_HEADERS
-    ../usagi/src/anidbapi.h
-    ../usagi/src/mask.h
-    ../usagi/src/watchsessionmanager.h
-    ../usagi/src/watchchunkmanager.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
 
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
 )
 
 add_executable(test_bitrate_preferences ${BITRATE_PREFERENCES_TEST_SOURCES} ${BITRATE_PREFERENCES_TEST_HEADERS})
@@ -2025,7 +1562,6 @@ add_test(NAME test_bitrate_preferences COMMAND test_bitrate_preferences -v2)
 # ==========================================================
 add_executable(test_anidbfileinfo
     test_anidbfileinfo.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/anidbfileinfo.cpp
 )
 
 target_link_libraries(test_anidbfileinfo PRIVATE
@@ -2051,7 +1587,6 @@ add_test(NAME test_anidbfileinfo COMMAND test_anidbfileinfo -v2)
 # ==========================================================
 add_executable(test_card_filtering
     test_card_filtering.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animemetadatacache.cpp
 )
 
 target_link_libraries(test_card_filtering PRIVATE
@@ -2079,7 +1614,6 @@ add_test(NAME test_card_filtering COMMAND test_card_filtering -v2)
 # ==========================================================
 add_executable(test_relationdata
     test_relationdata.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/relationdata.cpp
 )
 
 target_link_libraries(test_relationdata PRIVATE
@@ -2105,7 +1639,6 @@ add_test(NAME test_relationdata COMMAND test_relationdata -v2)
 # ==========================================================
 add_executable(test_cardcreationdata_api
     test_cardcreationdata_api.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/relationdata.cpp
 )
 
 target_link_libraries(test_cardcreationdata_api PRIVATE
@@ -2131,7 +1664,6 @@ add_test(NAME test_cardcreationdata_api COMMAND test_cardcreationdata_api -v2)
 # ==========================================================
 add_executable(test_animechain
     test_animechain.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animechain.cpp
 )
 
 target_link_libraries(test_animechain PRIVATE
@@ -2157,8 +1689,6 @@ add_test(NAME test_animechain COMMAND test_animechain -v2)
 # ==========================================================
 add_executable(test_chain_sorting
     test_chain_sorting.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animechain.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animestats.cpp
 )
 
 target_link_libraries(test_chain_sorting PRIVATE
@@ -2184,8 +1714,6 @@ add_test(NAME test_chain_sorting COMMAND test_chain_sorting -v2)
 # ==========================================================
 add_executable(test_hidden_card_sorting
     test_hidden_card_sorting.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animechain.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animestats.cpp
 )
 
 target_link_libraries(test_hidden_card_sorting PRIVATE
@@ -2211,70 +1739,9 @@ add_test(NAME test_hidden_card_sorting COMMAND test_hidden_card_sorting -v2)
 # ==========================================================
 set(CHAIN_FILTERING_STANDALONE_TEST_SOURCES
     test_chain_filtering_standalone.cpp
-    ../usagi/src/mylistcardmanager.cpp
-    ../usagi/src/animecard.cpp
-    ../usagi/src/flowlayout.cpp
-    ../usagi/src/virtualflowlayout.cpp
-    ../usagi/src/playbuttondelegate.cpp
-    ../usagi/src/epno.cpp
-    ../usagi/src/aired.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/myanidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/watchsessionmanager.cpp
-    ../usagi/src/watchchunkmanager.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/sessioninfo.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
-    ../usagi/src/animestats.cpp
-    ../usagi/src/cachedanimedata.cpp
-    ../usagi/src/taginfo.cpp
-    ../usagi/src/cardfileinfo.cpp
-    ../usagi/src/cardepisodeinfo.cpp
-    ../usagi/src/relationdata.cpp
-    ../usagi/src/animechain.cpp
 )
 
 set(CHAIN_FILTERING_STANDALONE_TEST_HEADERS
-    ../usagi/src/mylistcardmanager.h
-    ../usagi/src/animecard.h
-    ../usagi/src/flowlayout.h
-    ../usagi/src/virtualflowlayout.h
-    ../usagi/src/playbuttondelegate.h
-    ../usagi/src/epno.h
-    ../usagi/src/aired.h
-    ../usagi/src/anidbapi.h
-    ../usagi/src/main.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
-    ../usagi/src/watchsessionmanager.h
-    ../usagi/src/watchchunkmanager.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
-    ../usagi/src/sessioninfo.h
-    ../usagi/src/animechain.h
-    ../usagi/src/animestats.h
-    ../usagi/src/cachedanimedata.h
-    ../usagi/src/taginfo.h
-    ../usagi/src/cardfileinfo.h
-    ../usagi/src/cardepisodeinfo.h
-    ../usagi/src/relationdata.h
 )
 
 add_executable(test_chain_filtering_standalone ${CHAIN_FILTERING_STANDALONE_TEST_SOURCES} ${CHAIN_FILTERING_STANDALONE_TEST_HEADERS})
@@ -2346,10 +1813,6 @@ add_test(NAME test_filter_system COMMAND test_filter_system -v2)
 # ==========================================================
 add_executable(test_filter_classes
     test_filter_classes.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animefilter.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animemetadatacache.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animestats.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/cachedanimedata.cpp
 )
 
 target_link_libraries(test_filter_classes PRIVATE
@@ -2377,8 +1840,6 @@ add_test(NAME test_filter_classes COMMAND test_filter_classes -v2)
 # ==========================================================
 add_executable(test_recent_episode_air_date_sort
     test_recent_episode_air_date_sort.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animechain.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animestats.cpp
 )
 
 target_link_libraries(test_recent_episode_air_date_sort PRIVATE
@@ -2404,8 +1865,6 @@ add_test(NAME test_recent_episode_air_date_sort COMMAND test_recent_episode_air_
 # ==========================================================
 add_executable(test_recent_episode_sort_improvements
     test_recent_episode_sort_improvements.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animechain.cpp
-    ${CMAKE_SOURCE_DIR}/usagi/src/animestats.cpp
 )
 
 target_link_libraries(test_recent_episode_sort_improvements PRIVATE
@@ -2432,45 +1891,10 @@ add_test(NAME test_recent_episode_sort_improvements COMMAND test_recent_episode_
 set(HASHER_CARD_UPDATE_SIGNAL_TEST_SOURCES
     test_hasher_card_update_signal.cpp
     test_stubs.cpp
-    ../usagi/src/hashercoordinator.cpp
-    ../usagi/src/hashingtask.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/myanidbapi.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/hasherthreadpool.cpp
-    ../usagi/src/hasherthread.cpp
-    ../usagi/src/progresstracker.cpp
 )
 
 set(HASHER_CARD_UPDATE_SIGNAL_TEST_HEADERS
     test_hashes_stub.h
-    ../usagi/src/hashercoordinator.h
-    ../usagi/src/anidbapi.h
-    ../usagi/src/logger.h
-    ../usagi/src/main.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/hasherthreadpool.h
-    ../usagi/src/hasherthread.h
 )
 
 add_executable(test_hasher_card_update_signal ${HASHER_CARD_UPDATE_SIGNAL_TEST_SOURCES} ${HASHER_CARD_UPDATE_SIGNAL_TEST_HEADERS})
@@ -2503,70 +1927,9 @@ add_test(NAME test_hasher_card_update_signal COMMAND test_hasher_card_update_sig
 # Test: Missing anime data request deduplication
 set(MISSING_ANIME_DATA_REQUEST_TEST_SOURCES
     test_missing_anime_data_request.cpp
-    ../usagi/src/mylistcardmanager.cpp
-    ../usagi/src/animecard.cpp
-    ../usagi/src/flowlayout.cpp
-    ../usagi/src/virtualflowlayout.cpp
-    ../usagi/src/playbuttondelegate.cpp
-    ../usagi/src/epno.cpp
-    ../usagi/src/aired.cpp
-    ../usagi/src/anidbapi.cpp
-    ../usagi/src/myanidbapi.cpp
-    ../usagi/src/mask.cpp
-    ../usagi/src/anidbapi_settings.cpp
-    ../usagi/src/hash/ed2k.cpp
-    ../usagi/src/hash/md4.cpp
-    ../usagi/src/Qt-AES-master/qaesencryption.cpp
-    ../usagi/src/logger.cpp
-    ../usagi/src/watchsessionmanager.cpp
-    ../usagi/src/watchchunkmanager.cpp
-    ../usagi/src/anidbanimeinfo.cpp
-    ../usagi/src/anidbfileinfo.cpp
-    ../usagi/src/anidbepisodeinfo.cpp
-    ../usagi/src/anidbgroupinfo.cpp
-    ../usagi/src/applicationsettings.cpp
-    ../usagi/src/sessioninfo.cpp
-    ../usagi/src/truncatedresponseinfo.cpp
-    ../usagi/src/replywaiter.cpp
-    ../usagi/src/filehashinfo.cpp
-    ../usagi/src/animestats.cpp
-    ../usagi/src/cachedanimedata.cpp
-    ../usagi/src/taginfo.cpp
-    ../usagi/src/cardfileinfo.cpp
-    ../usagi/src/cardepisodeinfo.cpp
-    ../usagi/src/relationdata.cpp
-    ../usagi/src/animechain.cpp
 )
 
 set(MISSING_ANIME_DATA_REQUEST_TEST_HEADERS
-    ../usagi/src/mylistcardmanager.h
-    ../usagi/src/animecard.h
-    ../usagi/src/flowlayout.h
-    ../usagi/src/virtualflowlayout.h
-    ../usagi/src/playbuttondelegate.h
-    ../usagi/src/epno.h
-    ../usagi/src/aired.h
-    ../usagi/src/anidbapi.h
-    ../usagi/src/main.h
-    ../usagi/src/hash/ed2k.h
-    ../usagi/src/hash/md4.h
-    ../usagi/src/Qt-AES-master/qaesencryption.h
-    ../usagi/src/logger.h
-    ../usagi/src/watchsessionmanager.h
-    ../usagi/src/watchchunkmanager.h
-    ../usagi/src/anidbanimeinfo.h
-    ../usagi/src/anidbfileinfo.h
-    ../usagi/src/anidbepisodeinfo.h
-    ../usagi/src/anidbgroupinfo.h
-    ../usagi/src/applicationsettings.h
-    ../usagi/src/sessioninfo.h
-    ../usagi/src/animechain.h
-    ../usagi/src/animestats.h
-    ../usagi/src/cachedanimedata.h
-    ../usagi/src/taginfo.h
-    ../usagi/src/cardfileinfo.h
-    ../usagi/src/cardepisodeinfo.h
-    ../usagi/src/relationdata.h
 )
 
 add_executable(test_missing_anime_data_request ${MISSING_ANIME_DATA_REQUEST_TEST_SOURCES} ${MISSING_ANIME_DATA_REQUEST_TEST_HEADERS})
@@ -2609,19 +1972,9 @@ add_test(NAME test_missing_anime_data_request COMMAND test_missing_anime_data_re
 # Test: Deletion Candidate Display infrastructure
 set(DELETION_CANDIDATE_DISPLAY_TEST_SOURCES
     test_deletion_candidate_display.cpp
-    ../usagi/src/deletionlockmanager.cpp
-    ../usagi/src/factorweightlearner.cpp
-    ../usagi/src/deletionhistorymanager.cpp
-    ../usagi/src/logger.cpp
 )
 
 set(DELETION_CANDIDATE_DISPLAY_TEST_HEADERS
-    ../usagi/src/deletionlockmanager.h
-    ../usagi/src/factorweightlearner.h
-    ../usagi/src/deletionhistorymanager.h
-    ../usagi/src/deletionlock.h
-    ../usagi/src/deletionhistoryentry.h
-    ../usagi/src/logger.h
 )
 
 add_executable(test_deletion_candidate_display ${DELETION_CANDIDATE_DISPLAY_TEST_SOURCES} ${DELETION_CANDIDATE_DISPLAY_TEST_HEADERS})
@@ -2655,3 +2008,37 @@ if(WIN32)
 endif()
 
 add_test(NAME test_deletion_candidate_display COMMAND test_deletion_candidate_display -v2)
+
+# ==========================================================
+# LINK TEST EXECUTABLES TO SHARED CORE
+# ==========================================================
+get_property(USAGI_TEST_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(test_target ${USAGI_TEST_TARGETS})
+    if(test_target STREQUAL "usagi_test_core")
+        continue()
+    endif()
+    get_target_property(test_type ${test_target} TYPE)
+    if(NOT test_type STREQUAL "EXECUTABLE")
+        continue()
+    endif()
+    target_link_libraries(${test_target} PRIVATE usagi_test_core)
+
+    # Keep QTest translation units out of unity batches (they end with
+    # #include "test_*.moc" and are the only heavy TU left in most targets).
+    get_target_property(test_sources ${test_target} SOURCES)
+    if(test_sources)
+        set(unity_source_count 0)
+        foreach(test_source ${test_sources})
+            get_filename_component(test_source_name "${test_source}" NAME)
+            if(test_source_name MATCHES "^test_.*\.cpp$")
+                set_source_files_properties(${test_source} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+            elseif(test_source_name MATCHES "\.cpp$")
+                math(EXPR unity_source_count "${unity_source_count} + 1")
+            endif()
+        endforeach()
+        # Avoid generating empty unity translation units for single-source tests.
+        if(unity_source_count LESS 2)
+            set_target_properties(${test_target} PROPERTIES UNITY_BUILD OFF)
+        endif()
+    endif()
+endforeach()

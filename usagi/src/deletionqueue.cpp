@@ -8,6 +8,7 @@
 #include <QSqlError>
 #include <QThread>
 #include <algorithm>
+#include <cmath>
 
 DeletionQueue::DeletionQueue(HybridDeletionClassifier &classifier,
                              DeletionLockManager &lockManager,
@@ -18,6 +19,7 @@ DeletionQueue::DeletionQueue(HybridDeletionClassifier &classifier,
     , m_lockManager(lockManager)
     , m_learner(learner)
 {
+    m_groupPreferences.ensureTablesExist();
 }
 
 // ---------------------------------------------------------------------------
@@ -60,6 +62,10 @@ void DeletionQueue::rebuild()
 
     LOG(QString("DeletionQueue: found %1 local file(s) for classification").arg(lids.size()));
 
+    // Load settings used by every classifier pass once instead of per file
+    m_classifier.refreshCaches();
+    m_groupPreferences.ensureTablesExist();
+
     m_protectedCount  = 0;
     m_totalClassified = lids.size();
     int classifiedCount = 0;
@@ -87,7 +93,20 @@ void DeletionQueue::rebuild()
             .arg(m_candidates.size()).arg(m_lockedFiles.size()).arg(m_protectedCount));
     }
 
-    std::sort(m_candidates.begin(), m_candidates.end());
+    std::sort(m_candidates.begin(), m_candidates.end(),
+              [this](const DeletionCandidate &a, const DeletionCandidate &b) {
+        if (a.tier != b.tier) return a.tier < b.tier;
+        if (std::abs(a.learnedScore - b.learnedScore) > 1e-9) {
+            return a.learnedScore < b.learnedScore;
+        }
+        // Same-episode explicit group preference breaks exact score ties:
+        // the lower-ranked group's file is deleted first.
+        if (a.eid == b.eid && a.gid > 0 && b.gid > 0 && a.gid != b.gid) {
+            if (m_groupPreferences.isHigher(a.gid, b.gid)) return false;
+            if (m_groupPreferences.isHigher(b.gid, a.gid)) return true;
+        }
+        return a.lid < b.lid;
+    });
     std::sort(m_lockedFiles.begin(), m_lockedFiles.end());
 
     LOG(QString("DeletionQueue: rebuilt — %1 candidates, %2 locked, %3 protected")
@@ -134,22 +153,125 @@ bool DeletionQueue::needsUserChoice() const
         if (tier3Count >= 2) break;
     }
     if (tier3Count < 2) return true;
-    // Check confidence
-    return m_learner.scoreDifference(
-               m_candidates[0].factorValues,
-               m_candidates[1].factorValues) < FactorWeightLearner::CONFIDENCE_THRESHOLD;
+    // Check confidence using the full score (learned + procedural contributions).
+    return std::abs(m_candidates[0].learnedScore - m_candidates[1].learnedScore)
+           < FactorWeightLearner::CONFIDENCE_THRESHOLD;
+}
+
+namespace {
+int versionFromState(int state)
+{
+    if (state & 32) return 5;
+    if (state & 16) return 4;
+    if (state & 8) return 3;
+    if (state & 4) return 2;
+    return 1;
+}
+
+QString groupLabel(const DeletionCandidate &c)
+{
+    if (!c.groupName.trimmed().isEmpty()) return c.groupName.trimmed();
+    if (c.gid > 0) return QStringLiteral("Group %1").arg(c.gid);
+    return QStringLiteral("Unknown group");
+}
+
+bool sameObjectiveAttributes(const DeletionCandidate &a, const DeletionCandidate &b)
+{
+    return versionFromState(a.state) == versionFromState(b.state)
+        && a.quality  == b.quality
+        && a.audioLang == b.audioLang
+        && a.subLang  == b.subLang;
+}
+
+QStringList differingFactors(const DeletionCandidate &a, const DeletionCandidate &b)
+{
+    QStringList diffs;
+    for (const QString &f : FactorWeightLearner::factorNames()) {
+        const double diff = a.factorValues.value(f, 0.0) - b.factorValues.value(f, 0.0);
+        if (std::abs(diff) >= FactorWeightLearner::MIN_FACTOR_DIFFERENCE) {
+            diffs.append(f);
+        }
+    }
+    return diffs;
+}
+
+QString factorPromptReason(const QString &factor)
+{
+    if (factor == QLatin1String("storage_cost")) {
+        return QStringLiteral("Only storage_cost differs (file size). "
+                              "This choice updates only the storage_cost weight.");
+    }
+    if (factor == QLatin1String("watch_recency")) {
+        return QStringLiteral("Only watch_recency differs (last watched). "
+                              "This choice updates only the watch_recency weight.");
+    }
+    if (factor == QLatin1String("view_percentage")) {
+        return QStringLiteral("Only view_percentage differs (watch progress). "
+                              "This choice updates only the view_percentage weight.");
+    }
+    return QStringLiteral("Only %1 differs. This choice updates only that weight.").arg(factor);
+}
+}
+
+DeletionChoicePrompt DeletionQueue::getChoice() const
+{
+    DeletionChoicePrompt prompt;
+    if (m_candidates.isEmpty()) {
+        return prompt;
+    }
+
+    const DeletionCandidate &top = m_candidates.first();
+    prompt.a = top;
+    if (top.tier != DeletionTier::LEARNED_PREFERENCE) {
+        return prompt;
+    }
+
+    for (int i = 1; i < m_candidates.size(); ++i) {
+        const DeletionCandidate &partner = m_candidates[i];
+        if (partner.tier != DeletionTier::LEARNED_PREFERENCE) {
+            continue;
+        }
+        if (!sameObjectiveAttributes(top, partner)) {
+            continue;
+        }
+
+        const QStringList diffs = differingFactors(top, partner);
+        if (diffs.isEmpty()) {
+            const bool sameEpisodeGroupPair =
+                top.eid == partner.eid
+                && top.gid > 0 && partner.gid > 0
+                && top.gid != partner.gid;
+            if (sameEpisodeGroupPair) {
+                prompt.b = partner;
+                prompt.target = QStringLiteral("group_preference");
+                prompt.reason = QStringLiteral(
+                    "Same episode, only group differs (A: %1, B: %2). "
+                    "Deleting one records the kept group over the deleted group.")
+                    .arg(groupLabel(top), groupLabel(partner));
+                return prompt;
+            }
+            continue; // no isolated target
+        }
+
+        if (diffs.size() == 1) {
+            prompt.b = partner;
+            prompt.target = diffs.first();
+            prompt.reason = factorPromptReason(prompt.target);
+            return prompt;
+        }
+        // Multiple factors differ -> confounded; not allowed as a weighted choice.
+    }
+
+    // No isolated A/B partner: fall back to single confirmation (no learning).
+    prompt.target.clear();
+    prompt.reason = top.reason;
+    return prompt;
 }
 
 QPair<DeletionCandidate, DeletionCandidate> DeletionQueue::getAvsBPair() const
 {
-    if (m_candidates.size() >= 2) {
-        return qMakePair(m_candidates[0], m_candidates[1]);
-    }
-    if (m_candidates.size() == 1) {
-        DeletionCandidate empty;
-        return qMakePair(m_candidates[0], empty);
-    }
-    return {};
+    const DeletionChoicePrompt prompt = getChoice();
+    return qMakePair(prompt.a, prompt.b);
 }
 
 // ---------------------------------------------------------------------------
@@ -184,12 +306,55 @@ void DeletionQueue::unlockEpisode(int eid)
 // A vs B choice
 // ---------------------------------------------------------------------------
 
-void DeletionQueue::recordChoice(int keptLid, int deletedLid)
+QMap<QString, double> DeletionQueue::factorsFor(int lid) const
 {
-    // Find factor values for both files
+    return m_classifier.normalizeFactors(lid);
+}
+
+void DeletionQueue::recordChoice(int keptLid, int deletedLid, const QString &target)
+{
+    if (target == QLatin1String("group_preference")) {
+        auto gidForLid = [this](int lid) {
+            for (const DeletionCandidate &c : m_candidates) {
+                if (c.lid == lid && c.gid > 0) return c.gid;
+            }
+            for (const DeletionCandidate &c : m_lockedFiles) {
+                if (c.lid == lid && c.gid > 0) return c.gid;
+            }
+            QSqlDatabase db = QSqlDatabase::database();
+            if (!db.isValid() || !db.isOpen()) return -1;
+            QSqlQuery q(db);
+            q.prepare("SELECT f.gid FROM mylist m "
+                      "LEFT JOIN file f ON f.fid = m.fid WHERE m.lid = :lid");
+            q.bindValue(":lid", lid);
+            if (q.exec() && q.next()) return q.value(0).toInt();
+            return -1;
+        };
+
+        const int keptGid = gidForLid(keptLid);
+        const int deletedGid = gidForLid(deletedLid);
+        if (keptGid > 0 && deletedGid > 0 && keptGid != deletedGid) {
+            m_groupPreferences.recordPreference(keptGid, deletedGid);
+            LOG(QString("DeletionQueue: group preference keptGid=%1 > deletedGid=%2")
+                .arg(keptGid).arg(deletedGid));
+        } else {
+            LOG(QString("DeletionQueue: invalid group preference keptGid=%1 deletedGid=%2")
+                .arg(keptGid).arg(deletedGid));
+        }
+        rebuild();
+        return;
+    }
+
+    if (target.isEmpty() || !FactorWeightLearner::factorNames().contains(target)) {
+        LOG(QString("DeletionQueue: no weighted target for kept=%1 deleted=%2 target='%3'")
+            .arg(keptLid).arg(deletedLid).arg(target));
+        rebuild();
+        return;
+    }
+
+    // Isolated single-factor weighted choice.
     QMap<QString, double> keptFactors   = m_classifier.normalizeFactors(keptLid);
     QMap<QString, double> deletedFactors = m_classifier.normalizeFactors(deletedLid);
-
-    m_learner.recordChoice(keptLid, deletedLid, keptFactors, deletedFactors);
+    m_learner.recordChoice(keptLid, deletedLid, target, keptFactors, deletedFactors);
     rebuild();
 }

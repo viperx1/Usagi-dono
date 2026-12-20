@@ -103,31 +103,70 @@ if ($TestExe -and $TestExe.Count -gt 0) {
     Write-Host "Found $($testExecutables.Count) test executable(s)"
 }
 
-foreach ($exe in $testExecutables) {
-    $exeName = Split-Path $exe -Leaf
-    Write-Host "=== $exeName ==="
+# Execute test classes (one executable per class) in parallel, bounded by CPU count.
+$maxParallel = [Math]::Max(1, [Environment]::ProcessorCount)
+if ($env:USAGI_TEST_JOBS) { $maxParallel = [int]$env:USAGI_TEST_JOBS }
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("usagi-tests-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
-    $tests = & $exe -functions | ForEach-Object {
-        $_.Trim() -replace "\(\)$",""
+$queue = [System.Collections.Queue]::new()
+foreach ($exe in $testExecutables) { $queue.Enqueue($exe) }
+$running = @()
+$completed = @()
+
+while ($queue.Count -gt 0 -or $running.Count -gt 0) {
+    while ($running.Count -lt $maxParallel -and $queue.Count -gt 0) {
+        $exe = $queue.Dequeue()
+        $exeName = Split-Path $exe -Leaf
+        $stdout = Join-Path $tempDir ($exeName + ".out.txt")
+        $stderr = Join-Path $tempDir ($exeName + ".err.txt")
+        $p = Start-Process -FilePath $exe -ArgumentList @('-v2') -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $null = $p.Handle
+        $running += [PSCustomObject]@{ Exe = $exe; Name = $exeName; StdOut = $stdout; StdErr = $stderr; Process = $p }
     }
+    $stillRunning = @()
+    foreach ($r in $running) {
+        if ($r.Process.HasExited) {
+            $r.Process.WaitForExit()
+            $r | Add-Member -NotePropertyName ExitCode -NotePropertyValue $r.Process.ExitCode -Force
+            $completed += $r
+        } else {
+            $stillRunning += $r
+        }
+    }
+    $running = $stillRunning
+    if ($running.Count -gt 0) { Start-Sleep -Milliseconds 50 }
+}
 
-    foreach ($test in $tests) {
-        $output = & $exe -v2 $test 2>&1
-        $output | Out-File $fullVerboseLog -Append
+foreach ($r in ($completed | Sort-Object Name)) {
+    $exeName = $r.Name
+    Write-Host "=== $exeName ==="
+    $output = @()
+    if (Test-Path $r.StdOut) { $output += Get-Content $r.StdOut }
+    if (Test-Path $r.StdErr) { $output += Get-Content $r.StdErr }
+    if ($output.Count -gt 0) { $output | Out-File $fullVerboseLog -Append }
 
-        if ($output -match "FAIL!") {
-            Write-Host "[FAIL] $test"
-
+    $failedFunctions = @()
+    foreach ($line in $output) {
+        if ($line -match "FAIL!\s*:\s*[^:]+::([^\s(]+)") {
+            $failedFunctions += $Matches[1]
+        }
+    }
+    if ($r.ExitCode -ne 0 -or $failedFunctions.Count -gt 0 -or ($output -match "FAIL!")) {
+        if ($failedFunctions.Count -eq 0) { $failedFunctions = @("(suite)") }
+        foreach ($test in ($failedFunctions | Select-Object -Unique)) {
+            Write-Host "[FAIL] $exeName :: $test"
             $failedTests += [PSCustomObject]@{
                 Executable = $exeName
                 Test       = $test
                 Output     = ($output -join "`n")
             }
-        } else {
-            Write-Host "[PASS] $test"
         }
+    } else {
+        Write-Host "[PASS] $exeName"
     }
 }
+Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
 
 if ($failedTests.Count -eq 0) {
     Write-Host "All tests passed. No GitHub issue created."

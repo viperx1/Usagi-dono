@@ -48,11 +48,11 @@ void CurrentChoiceWidget::refresh()
     populateHistory();
 
     if (m_queue.needsUserChoice()) {
-        auto pair = m_queue.getAvsBPair();
-        if (pair.second.lid > 0) {
-            populateAvsB(pair.first, pair.second);
+        const DeletionChoicePrompt choice = m_queue.getChoice();
+        if (choice.hasSecond()) {
+            populateAvsB(choice.a, choice.b, choice.target, choice.reason);
         } else {
-            populateAvsBSingleConfirmation(pair.first);
+            populateAvsBSingleConfirmation(choice.a, choice.reason);
         }
     } else {
         clearAvsB();
@@ -145,6 +145,7 @@ void CurrentChoiceWidget::setupAvsBGroupBox()
 
     m_avsbStatusLabel = new QLabel("No pending choice");
     m_avsbStatusLabel->setStyleSheet("font-weight: bold;");
+    m_avsbStatusLabel->setWordWrap(true);
     lay->addWidget(m_avsbStatusLabel);
 
     // Two side-by-side columns: each has a card slot + info label
@@ -259,6 +260,7 @@ void CurrentChoiceWidget::setupHistoryGroupBox()
     m_historyTypeFilter->addItem("procedural");
     m_historyTypeFilter->addItem("learned_auto");
     m_historyTypeFilter->addItem("user_avsb");
+    m_historyTypeFilter->addItem("group_preference");
     m_historyTypeFilter->addItem("manual");
     connect(m_historyTypeFilter, &QComboBox::currentIndexChanged, this, &CurrentChoiceWidget::onHistoryFilterChanged);
     filterRow->addWidget(m_historyTypeFilter);
@@ -278,33 +280,54 @@ void CurrentChoiceWidget::setupHistoryGroupBox()
 // Populate helpers
 // ---------------------------------------------------------------------------
 
-void CurrentChoiceWidget::populateAvsB(const DeletionCandidate &a, const DeletionCandidate &b)
+void CurrentChoiceWidget::populateAvsB(const DeletionCandidate &a, const DeletionCandidate &b,
+                                      const QString &target, const QString &promptReason)
 {
     clearCards();
     m_currentALid = a.lid;
     m_currentBLid = b.lid;
+    m_currentA = a;
+    m_currentB = b;
+    m_currentTarget = target;
+    m_currentPromptReason = promptReason;
     m_readOnlyMode = false;
+    logPresentedChoice("avsb", target, promptReason, a, &b);
 
-    m_avsbStatusLabel->setText(QString::fromUtf8("\u26A1 Choice needed"));  // ⚡
+    QString status = QString::fromUtf8("\u26A1 Choice needed");
+    if (!promptReason.isEmpty()) {
+        status += QString("\n%1").arg(promptReason);
+    }
+    m_avsbStatusLabel->setText(status);
     showCardForSide(a.aid, m_sideALayout, m_cardA);
     m_infoALabel->setText(QString("[A] %1\n%2").arg(a.filePath, formatFileDetails(a)));
     showCardForSide(b.aid, m_sideBLayout, m_cardB);
     m_infoBLabel->setText(QString("[B] %1\n%2").arg(b.filePath, formatFileDetails(b)));
 
     m_deleteAButton->setVisible(true);
+    m_deleteAButton->setText("Delete A");
     m_deleteBButton->setVisible(true);
     m_skipButton->setVisible(true);
     m_backToQueueButton->setVisible(false);
 }
 
-void CurrentChoiceWidget::populateAvsBSingleConfirmation(const DeletionCandidate &candidate)
+void CurrentChoiceWidget::populateAvsBSingleConfirmation(const DeletionCandidate &candidate,
+                                                         const QString &promptReason)
 {
     clearCards();
     m_currentALid = candidate.lid;
     m_currentBLid = -1;
+    m_currentA = candidate;
+    m_currentB = DeletionCandidate();
+    m_currentTarget.clear();
+    m_currentPromptReason = promptReason;
     m_readOnlyMode = false;
+    logPresentedChoice("single", QString(), promptReason, candidate, nullptr);
 
-    m_avsbStatusLabel->setText("Delete this file?");
+    QString status = QStringLiteral("Delete this file?");
+    if (!promptReason.isEmpty()) {
+        status += QString("\n%1").arg(promptReason);
+    }
+    m_avsbStatusLabel->setText(status);
     showCardForSide(candidate.aid, m_sideALayout, m_cardA);
     m_infoALabel->setText(QString("%1\n%2").arg(candidate.filePath, formatFileDetails(candidate)));
     m_infoBLabel->setText("");
@@ -322,6 +345,10 @@ void CurrentChoiceWidget::populateAvsBReadOnly(const DeletionHistoryEntry &entry
     m_readOnlyMode = true;
     m_currentALid = -1;
     m_currentBLid = -1;
+    m_currentA = DeletionCandidate();
+    m_currentB = DeletionCandidate();
+    m_currentTarget.clear();
+    m_currentPromptReason.clear();
 
     m_avsbStatusLabel->setText("History entry (read-only)");
     showCardForSide(entry.aid, m_sideALayout, m_cardA);
@@ -342,6 +369,10 @@ void CurrentChoiceWidget::clearAvsB()
     clearCards();
     m_currentALid = -1;
     m_currentBLid = -1;
+    m_currentA = DeletionCandidate();
+    m_currentB = DeletionCandidate();
+    m_currentTarget.clear();
+    m_currentPromptReason.clear();
     m_avsbStatusLabel->setText("No pending choice");
     m_infoALabel->setText("");
     m_infoBLabel->setText("");
@@ -447,6 +478,7 @@ QString CurrentChoiceWidget::formatFileDetails(const DeletionCandidate &c) const
     QStringList parts;
     parts << c.animeName;
     if (!c.episodeLabel.isEmpty()) parts << c.episodeLabel;
+    if (!c.groupName.trimmed().isEmpty()) parts << QString("Group: %1").arg(c.groupName.trimmed());
     parts << QString("Tier: %1").arg(formatTier(c.tier));
     parts << c.reason;
     if (c.locked) parts << QString::fromUtf8("\xF0\x9F\x94\x92 Locked");
@@ -466,6 +498,77 @@ QString CurrentChoiceWidget::formatTier(int tier) const
     }
 }
 
+QString CurrentChoiceWidget::formatFactorsLog(const QMap<QString, double> &factors) const
+{
+    QStringList parts;
+    for (auto it = factors.constBegin(); it != factors.constEnd(); ++it) {
+        parts << QString("%1=%2").arg(it.key(), QString::number(it.value(), 'f', 4));
+    }
+    return parts.join(",");
+}
+
+QString CurrentChoiceWidget::formatWeightsLog() const
+{
+    return formatFactorsLog(m_learner.allWeights());
+}
+
+QString CurrentChoiceWidget::formatCandidateLog(const DeletionCandidate &c) const
+{
+    QMap<QString, double> factors = c.factorValues;
+    if (factors.isEmpty() && c.lid > 0) {
+        factors = m_queue.factorsFor(c.lid);
+    }
+    QStringList parts;
+    parts << QString("lid=%1").arg(c.lid);
+    parts << QString("aid=%1").arg(c.aid);
+    parts << QString("eid=%1").arg(c.eid);
+    parts << QString("tier=%1(%2)").arg(c.tier).arg(formatTier(c.tier));
+    parts << QString("score=%1").arg(QString::number(c.learnedScore, 'f', 4));
+    parts << QString("replacementLid=%1").arg(c.replacementLid);
+    parts << QString("size=%1").arg(c.fileSize);
+    parts << QString("locked=%1").arg(c.locked ? 1 : 0);
+    parts << QString("gid=%1").arg(c.gid);
+    parts << QString("group=\"%1\"").arg(c.groupName);
+    parts << QString("anime=\"%1\"").arg(c.animeName);
+    parts << QString("episode=\"%1\"").arg(c.episodeLabel);
+    parts << QString("path=\"%1\"").arg(c.filePath);
+    parts << QString("reason=\"%1\"").arg(c.reason);
+    parts << QString("factors={%1}").arg(formatFactorsLog(factors));
+    return parts.join(" ");
+}
+
+QString CurrentChoiceWidget::groupLabelFor(const DeletionCandidate &c)
+{
+    if (!c.groupName.trimmed().isEmpty()) return c.groupName.trimmed();
+    if (c.gid > 0) return QStringLiteral("Group %1").arg(c.gid);
+    return QStringLiteral("Unknown group");
+}
+
+void CurrentChoiceWidget::logPresentedChoice(const QString &mode,
+                                             const QString &target,
+                                             const QString &promptReason,
+                                             const DeletionCandidate &a,
+                                             const DeletionCandidate *b) const
+{
+    QString scoreDiff = "-";
+    if (b) {
+        scoreDiff = QString::number(m_learner.scoreDifference(
+                    a.factorValues.isEmpty() ? m_queue.factorsFor(a.lid) : a.factorValues,
+                    b->factorValues.isEmpty() ? m_queue.factorsFor(b->lid) : b->factorValues), 'f', 4);
+    }
+    LOG(QString("[Choice] presented mode=%1 target=%2 prompt=\"%3\" A={%4} B={%5} "
+                "weights={%6} trained=%7 choices=%8 scoreDiff=%9")
+        .arg(mode,
+             target.isEmpty() ? QStringLiteral("<none>") : target,
+             promptReason,
+             formatCandidateLog(a),
+             b ? formatCandidateLog(*b) : QStringLiteral("<none>"),
+             formatWeightsLog())
+        .arg(m_learner.isTrained() ? 1 : 0)
+        .arg(m_learner.totalChoicesMade())
+        .arg(scoreDiff));
+}
+
 // ---------------------------------------------------------------------------
 // Queue inspection (read-only A vs B)
 // ---------------------------------------------------------------------------
@@ -473,6 +576,12 @@ QString CurrentChoiceWidget::formatTier(int tier) const
 void CurrentChoiceWidget::showCandidateInAvsB(const DeletionCandidate &c, bool isLocked)
 {
     clearCards();
+    m_currentA = c;
+    m_currentB = DeletionCandidate();
+    m_currentTarget = QStringLiteral("__manual__");
+    m_currentPromptReason = QStringLiteral("Manual queue inspection");
+    logPresentedChoice(isLocked ? "manual-locked" : "manual-single",
+                       QStringLiteral("__manual__"), m_currentPromptReason, c, nullptr);
     showCardForSide(c.aid, m_sideALayout, m_cardA);
     m_infoALabel->setText(QString("[A] %1\n%2").arg(c.filePath, formatFileDetails(c)));
 
@@ -505,7 +614,12 @@ void CurrentChoiceWidget::showCandidatePair(const DeletionCandidate &a, const De
     clearCards();
     m_currentALid = a.lid;
     m_currentBLid = b.lid;
+    m_currentA = a;
+    m_currentB = b;
+    m_currentTarget = QStringLiteral("__manual__");
+    m_currentPromptReason = QStringLiteral("Manual queue selection");
     m_readOnlyMode = false;
+    logPresentedChoice("manual-pair", QStringLiteral("__manual__"), m_currentPromptReason, a, &b);
 
     m_avsbStatusLabel->setText(QString("Queue item \u2014 %1").arg(formatTier(a.tier)));
     showCardForSide(a.aid, m_sideALayout, m_cardA);
@@ -577,11 +691,47 @@ void CurrentChoiceWidget::onDeleteAClicked()
     if (m_currentALid <= 0) return;
     if (m_currentBLid > 0) {
         // A vs B: delete A, keep B
-        m_queue.recordChoice(m_currentBLid, m_currentALid);
-        emit deleteFileRequested(m_currentALid);
+        const int keptLid = m_currentBLid;
+        const int deletedLid = m_currentALid;
+        const bool isGroup = (m_currentTarget == QLatin1String("group_preference"));
+        const bool isManual = (m_currentTarget == QLatin1String("__manual__"));
+        const bool isWeighted = !m_currentTarget.isEmpty() && !isGroup && !isManual;
+        QString reason = m_currentPromptReason;
+        QString deletionType;
+        if (isGroup) {
+            reason = QString("Group preference: %1 > %2")
+                .arg(groupLabelFor(m_currentB), groupLabelFor(m_currentA));
+            deletionType = QStringLiteral("group_preference");
+            LOG(QString("[Choice] group-preference keptGroup=\"%1\" over deletedGroup=\"%2\" "
+                        "keptGid=%3 deletedGid=%4 keptLid=%5 deletedLid=%6")
+                .arg(groupLabelFor(m_currentB), groupLabelFor(m_currentA))
+                .arg(m_currentB.gid).arg(m_currentA.gid)
+                .arg(keptLid).arg(deletedLid));
+        } else if (isWeighted) {
+            reason = QString("Single-factor choice (%1): kept lid %2 over lid %3")
+                .arg(m_currentTarget).arg(keptLid).arg(deletedLid);
+            deletionType = QStringLiteral("user_avsb");
+            LOG(QString("[Choice] weighted target=%1 keptLid=%2 deletedLid=%3")
+                .arg(m_currentTarget).arg(keptLid).arg(deletedLid));
+        } else if (isManual) {
+            reason = QStringLiteral("Manual queue selection");
+            deletionType = QStringLiteral("manual");
+            LOG(QString("[Choice] manual action=delete-A keptLid=%1 deletedLid=%2")
+                .arg(keptLid).arg(deletedLid));
+        }
+        if (isWeighted || isGroup) {
+            m_queue.recordChoice(keptLid, deletedLid, m_currentTarget);
+        }
+        emit deleteFileRequested(deletedLid, reason, deletionType);
     } else {
-        // Single confirmation: delete
-        emit deleteFileRequested(m_currentALid);
+        // Single confirmation: delete, no learning
+        LOG(QString("[Choice] selected mode=single action=confirm-delete deletedLid=%1")
+            .arg(m_currentALid));
+        const QString reason = m_currentPromptReason.isEmpty() ? m_currentA.reason
+                                                               : m_currentPromptReason;
+        const QString deletionType = (m_currentTarget == QLatin1String("__manual__"))
+            ? QStringLiteral("manual") : QString();
+        emit deleteFileRequested(m_currentALid, reason, deletionType);
     }
     refresh();
 }
@@ -590,14 +740,48 @@ void CurrentChoiceWidget::onDeleteBClicked()
 {
     if (m_currentBLid <= 0) return;
     // A vs B: delete B, keep A
-    m_queue.recordChoice(m_currentALid, m_currentBLid);
-    emit deleteFileRequested(m_currentBLid);
+    const int keptLid = m_currentALid;
+    const int deletedLid = m_currentBLid;
+    const bool isGroup = (m_currentTarget == QLatin1String("group_preference"));
+    const bool isManual = (m_currentTarget == QLatin1String("__manual__"));
+    const bool isWeighted = !m_currentTarget.isEmpty() && !isGroup && !isManual;
+    QString reason = m_currentPromptReason;
+    QString deletionType;
+    if (isGroup) {
+        reason = QString("Group preference: %1 > %2")
+            .arg(groupLabelFor(m_currentA), groupLabelFor(m_currentB));
+        deletionType = QStringLiteral("group_preference");
+        LOG(QString("[Choice] group-preference keptGroup=\"%1\" over deletedGroup=\"%2\" "
+                    "keptGid=%3 deletedGid=%4 keptLid=%5 deletedLid=%6")
+            .arg(groupLabelFor(m_currentA), groupLabelFor(m_currentB))
+            .arg(m_currentA.gid).arg(m_currentB.gid)
+            .arg(keptLid).arg(deletedLid));
+    } else if (isWeighted) {
+        reason = QString("Single-factor choice (%1): kept lid %2 over lid %3")
+            .arg(m_currentTarget).arg(keptLid).arg(deletedLid);
+        deletionType = QStringLiteral("user_avsb");
+        LOG(QString("[Choice] weighted target=%1 keptLid=%2 deletedLid=%3")
+            .arg(m_currentTarget).arg(keptLid).arg(deletedLid));
+    } else if (isManual) {
+        reason = QStringLiteral("Manual queue selection");
+        deletionType = QStringLiteral("manual");
+        LOG(QString("[Choice] manual action=delete-B keptLid=%1 deletedLid=%2")
+            .arg(keptLid).arg(deletedLid));
+    }
+    if (isWeighted || isGroup) {
+        m_queue.recordChoice(keptLid, deletedLid, m_currentTarget);
+    }
+    emit deleteFileRequested(deletedLid, reason, deletionType);
     refresh();
 }
 
 void CurrentChoiceWidget::onSkipClicked()
 {
     // Skip — no learning, no deletion
+    LOG(QString("[Choice] skipped mode=%1 target=%2 A=%3 B=%4")
+        .arg(m_currentBLid > 0 ? "avsb" : "single")
+        .arg(m_currentTarget.isEmpty() ? QStringLiteral("<none>") : m_currentTarget)
+        .arg(m_currentALid).arg(m_currentBLid));
     clearAvsB();
 }
 

@@ -38,6 +38,7 @@ public:
 		QString filename;
         qint64 size;
 		QString hexdigest;
+		QString filePath;
 	};
 
 public slots:

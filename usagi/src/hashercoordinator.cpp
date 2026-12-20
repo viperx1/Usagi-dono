@@ -292,14 +292,16 @@ void HasherCoordinator::addFilesFromDirectory(const QString &dirPath)
 
 bool HasherCoordinator::shouldFilterFile(const QString &filePath)
 {
+    return shouldFilterFileName(QFileInfo(filePath).fileName());
+}
+
+bool HasherCoordinator::shouldFilterFileName(const QString &fileName)
+{
     updateFilterCache();
     
     if (m_cachedFilterRegexes.isEmpty()) {
         return false;
     }
-    
-    QFileInfo fileInfo(filePath);
-    QString fileName = fileInfo.fileName();
     
     for (const QRegularExpression &regex : m_cachedFilterRegexes) {
         if (regex.match(fileName).hasMatch()) {
@@ -340,12 +342,16 @@ void HasherCoordinator::updateFilterCache()
     }
 }
 
-void HasherCoordinator::hashesInsertRow(QFileInfo file, Qt::CheckState /*renameState*/, const QString& preloadedHash)
+void HasherCoordinator::hashesInsertRow(QFileInfo file, Qt::CheckState /*renameState*/, const QString& preloadedHash, qint64 fileSize)
 {
     int row = m_hashes->rowCount();
     m_hashes->insertRow(row);
     
     QTableWidgetItem *item;
+    const QString absolutePath = file.absoluteFilePath();
+    if (fileSize < 0) {
+        fileSize = file.size();
+    }
     
     // Filename
     item = new QTableWidgetItem(file.fileName());
@@ -355,8 +361,9 @@ void HasherCoordinator::hashesInsertRow(QFileInfo file, Qt::CheckState /*renameS
     item = new QTableWidgetItem(preloadedHash.isEmpty() ? "0" : "1");
     m_hashes->setItem(row, 1, item);
     
-    // Path
-    item = new QTableWidgetItem(file.absoluteFilePath());
+    // Path (store cached size in UserRole to avoid repeated filesystem stats)
+    item = new QTableWidgetItem(absolutePath);
+    item->setData(Qt::UserRole, fileSize);
     m_hashes->setItem(row, 2, item);
     
     // LF, LL, RF, RL, Move, Rename columns - all start with "?"
@@ -373,12 +380,17 @@ void HasherCoordinator::hashesInsertRow(QFileInfo file, Qt::CheckState /*renameS
         item->setBackground(QBrush(m_hashedFileColor));
     }
     m_hashes->setItem(row, 9, item);
+
+    m_rowIndexByPath.insert(absolutePath, row);
 }
 
 // Continuation in next message due to length...
 
 void HasherCoordinator::startHashing()
 {
+    m_hasherThreadsFinished = false;
+    m_emitHashingFinishedPending = false;
+
     QList<int> rowsWithHashes; // Rows that already have hashes
     int filesToHashCount = 0;
     
@@ -521,114 +533,111 @@ void HasherCoordinator::stopHashing()
 void HasherCoordinator::clearHasher()
 {
     m_hashes->setRowCount(0);
+    m_rowIndexByPath.clear();
+}
+
+int HasherCoordinator::findRowForHashedFile(const ed2k::ed2kfilestruct &fileData)
+{
+    if (!fileData.filePath.isEmpty()) {
+        auto it = m_rowIndexByPath.constFind(fileData.filePath);
+        if (it != m_rowIndexByPath.constEnd()) {
+            const int row = it.value();
+            QTableWidgetItem *pathItem = (row >= 0 && row < m_hashes->rowCount())
+                ? m_hashes->item(row, 2) : nullptr;
+            if (pathItem && pathItem->text() == fileData.filePath) {
+                return row;
+            }
+        }
+
+        // Row indices can shift if the user removes rows while hashing is idle.
+        // Recover and rebuild the path index lazily.
+        m_rowIndexByPath.clear();
+        for (int i = 0; i < m_hashes->rowCount(); ++i) {
+            QTableWidgetItem *pathItem = m_hashes->item(i, 2);
+            QTableWidgetItem *nameItem = m_hashes->item(i, 0);
+            if (!pathItem || !nameItem) {
+                continue;
+            }
+            const QString path = pathItem->text();
+            m_rowIndexByPath.insert(path, i);
+            if (path == fileData.filePath) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Fallback for hashers that did not provide a path: match filename + size.
+    for (int i = 0; i < m_hashes->rowCount(); ++i) {
+        QTableWidgetItem *nameItem = m_hashes->item(i, 0);
+        QTableWidgetItem *progressItem = m_hashes->item(i, 1);
+        if (!nameItem || !progressItem) {
+            continue;
+        }
+        if (nameItem->text() == fileData.filename && progressItem->text().startsWith("0")) {
+            QTableWidgetItem *pathItem = m_hashes->item(i, 2);
+            QTableWidgetItem *size = pathItem ? pathItem : nullptr;
+            const qint64 cachedSize = size ? size->data(Qt::UserRole).toLongLong() : -1;
+            if (cachedSize == fileData.size || cachedSize < 0) {
+                return i;
+            }
+        }
+    }
+    return -1;
 }
 
 void HasherCoordinator::onFileHashed(int /*threadId*/, ed2k::ed2kfilestruct fileData)
 {
-    for(int i=0; i<m_hashes->rowCount(); i++)
-    {
-        // Match by filename AND verify it's the file being hashed (progress starts with "0" - either "0" or "0.1" for assigned)
-        // This prevents matching wrong file when there are multiple files with the same name
-        QString progress = m_hashes->item(i, 1)->text();
-        if(m_hashes->item(i, 0)->text() == fileData.filename && progress.startsWith("0"))
-        {
-            // Additional check: verify file size matches to ensure we have the right file
-            QString filePath = m_hashes->item(i, 2)->text();
-            QFileInfo fileInfo(filePath);
-            if(!fileInfo.exists() || fileInfo.size() != fileData.size)
-            {
-                // Size mismatch or file doesn't exist - this is not the right file, continue searching
-                continue;
-            }
-            
-            // Mark as hashed in UI (use pre-allocated color object)
-            m_hashes->item(i, 0)->setBackground(m_hashedFileColor);
-            QTableWidgetItem *itemprogress = new QTableWidgetItem(QString("1"));
-            m_hashes->setItem(i, 1, itemprogress);
-            
-            // Generate and output ed2k link (no encoding)
-            QString ed2kLink = QString("ed2k://|file|%1|%2|%3|/")
-                .arg(fileData.filename)
-                .arg(fileData.size)
-                .arg(fileData.hexdigest);
-            m_hasherOutput->append(ed2kLink);
-            
-            emit logMessage(QString("File hashed: %1").arg(fileData.filename));
-            
-            // Update the hash column (column 9) in the UI to reflect the newly computed hash
-            if (QTableWidgetItem* hashItem = m_hashes->item(i, 9))
-            {
-                hashItem->setText(fileData.hexdigest);
-            }
-            else
-            {
-                // Column 9 doesn't exist, create it
-                QTableWidgetItem* newHashItem = new QTableWidgetItem(fileData.hexdigest);
-                m_hashes->setItem(i, 9, newHashItem);
-            }
-            
-            // Process file identification immediately instead of batching
-            if (m_addToMyList->checkState() > 0)
-            {
-                // Update hash in database with status=1 immediately
-                m_adbapi->updateLocalFileHash(filePath, fileData.hexdigest, 1);
-                
-                // Perform LocalIdentify immediately
-                // Note: This is done per-file instead of batching to provide immediate feedback
-                // LocalIdentify is a fast indexed database query, so the performance difference
-                // is negligible compared to the user experience improvement of seeing results
-                // immediately after each file is hashed rather than waiting for the entire batch
-                std::bitset<2> li = m_adbapi->LocalIdentify(fileData.size, fileData.hexdigest);
-                
-                // Update UI with LocalIdentify results
-                m_hashes->item(i, 3)->setText(QString((li[AniDBApi::LI_FILE_IN_DB])?"1":"0")); // File in database
-                
-                QString tag;
-                if(li[AniDBApi::LI_FILE_IN_DB] == 0)
-                {
-                    tag = m_adbapi->File(fileData.size, fileData.hexdigest);
-                    m_hashes->item(i, 5)->setText(tag);
-                    // File info not in local DB yet - File() API call queued to fetch from AniDB
-                }
-                else
-                {
-                    m_hashes->item(i, 5)->setText("0");
-                    // File is in local DB (previously fetched from AniDB)
-                    // Update status to 2 (in anidb) to prevent re-detection
-                    m_adbapi->UpdateLocalFileStatus(filePath, 2);
-                }
-
-                m_hashes->item(i, 4)->setText(QString((li[AniDBApi::LI_FILE_IN_MYLIST])?"1":"0")); // File in mylist
-                if(li[AniDBApi::LI_FILE_IN_MYLIST] == 0)
-                {
-                    tag = m_adbapi->MylistAdd(fileData.size, fileData.hexdigest, m_markWatched->checkState(), m_hasherFileState->currentIndex(), m_storage->text());
-                    m_hashes->item(i, 6)->setText(tag);
-                    // Status will be updated when MylistAdd completes (via UpdateLocalPath)
-                }
-                else
-                {
-                    m_hashes->item(i, 6)->setText("0");
-                    // File already in mylist - link the local_file and update status
-                    int lid = m_adbapi->LinkLocalFileToMylist(fileData.size, fileData.hexdigest, filePath);
-                    
-                    // Emit signal to notify that a file was linked to mylist (for card updates)
-                    if (lid > 0) {
-                        LOG(QString("File linked to mylist, emitting signal for lid=%1").arg(lid));
-                        emit fileLinkedToMylist(lid);
-                    } else {
-                        LOG(QString("WARNING: Failed to link file to mylist: %1 (size=%2, hash=%3)")
-                            .arg(filePath).arg(fileData.size).arg(fileData.hexdigest));
-                    }
-                }
-            }
-            else
-            {
-                LOG(QString("Skipping API processing for freshly hashed file: %1 (addToMylist=false)").arg(fileData.filename));
-            }
-            
-            break; // Found the file, no need to continue
-        }
+    const int i = findRowForHashedFile(fileData);
+    if (i < 0) {
+        return;
     }
+
+    QTableWidgetItem *progressItem = m_hashes->item(i, 1);
+    if (progressItem && !progressItem->text().startsWith("0")) {
+        return;
+    }
+    QTableWidgetItem *pathItem = m_hashes->item(i, 2);
+    const QString filePath = pathItem ? pathItem->text() : fileData.filePath;
+    if (filePath.isEmpty()) {
+        return;
+    }
+
+    // Mark as hashed in UI (use pre-allocated color object)
+    if (QTableWidgetItem *nameItem = m_hashes->item(i, 0)) {
+        nameItem->setBackground(m_hashedFileColor);
+    }
+    m_hashes->setItem(i, 1, new QTableWidgetItem(QString("1")));
+
+    // Generate and output ed2k link (no encoding)
+    QString ed2kLink = QString("ed2k://|file|%1|%2|%3|/")
+        .arg(fileData.filename)
+        .arg(fileData.size)
+        .arg(fileData.hexdigest);
+    m_hasherOutput->append(ed2kLink);
+
+    emit logMessage(QString("File hashed: %1").arg(fileData.filename));
+
+    // Update the hash column (column 9) in the UI to reflect the newly computed hash
+    if (QTableWidgetItem* hashItem = m_hashes->item(i, 9))
+    {
+        hashItem->setText(fileData.hexdigest);
+    }
+    else
+    {
+        QTableWidgetItem* newHashItem = new QTableWidgetItem(fileData.hexdigest);
+        m_hashes->setItem(i, 9, newHashItem);
+    }
+
+    // Batch database/API processing with the deferred queue so the UI thread
+    // doesn't perform a separate SQLite transaction for every hashed file.
+    HashingTask task(filePath, fileData.filename, fileData.hexdigest, fileData.size);
+    task.setRowIndex(i);
+    task.setUseUserSettings(true);
+    task.setAddToMylist(m_addToMyList->checkState() > 0);
+    task.setMarkWatchedState(m_markWatched->checkState());
+    task.setFileState(m_hasherFileState->currentIndex());
+    queueHashedFileForProcessing(task);
 }
 
 void HasherCoordinator::onProgressUpdate(int threadId, int total, int done)
@@ -660,6 +669,23 @@ void HasherCoordinator::onProgressUpdate(int threadId, int total, int done)
     }
 }
 
+void HasherCoordinator::maybeEmitHashingFinished()
+{
+    if (!m_emitHashingFinishedPending) {
+        return;
+    }
+    bool queueEmpty = false;
+    {
+        QMutexLocker locker(&m_deferredProcessingMutex);
+        queueEmpty = m_pendingHashedFilesQueue.isEmpty();
+    }
+    if (!queueEmpty || m_hashedFilesProcessingTimer->isActive()) {
+        return;
+    }
+    m_emitHashingFinishedPending = false;
+    emit hashingFinished();
+}
+
 void HasherCoordinator::onHashingFinished()
 {
     LOG("HasherCoordinator::onHashingFinished() - All hashing threads completed");
@@ -678,8 +704,10 @@ void HasherCoordinator::onHashingFinished()
         bar->setMaximum(1);
         bar->setVisible(false); // Hide thread progress bars when hashing is done
     }
-    
-    emit hashingFinished();
+
+    m_hasherThreadsFinished = true;
+    m_emitHashingFinishedPending = true;
+    maybeEmitHashingFinished();
 }
 
 void HasherCoordinator::provideNextFileToHash()
@@ -753,17 +781,30 @@ void HasherCoordinator::setupHashingProgress(const QStringList &files)
 
 int HasherCoordinator::calculateTotalHashParts(const QStringList &files)
 {
-    // TODO: Implement - extracted from Window::calculateTotalHashParts
-    int totalparts = 0;
+    // Use cached row sizes where available to avoid stat'ing every file again.
+    QHash<QString, qint64> cachedSizes;
+    cachedSizes.reserve(m_hashes->rowCount());
+    for (int i = 0; i < m_hashes->rowCount(); ++i) {
+        QTableWidgetItem *pathItem = m_hashes->item(i, 2);
+        if (!pathItem) {
+            continue;
+        }
+        const qint64 size = pathItem->data(Qt::UserRole).toLongLong();
+        if (size >= 0) {
+            cachedSizes.insert(pathItem->text(), size);
+        }
+    }
+
+    qint64 totalparts = 0;
     for(const QString &filepath : files)
     {
-        QFileInfo file(filepath);
-        double a = file.size();
-        double b = a/102400;
-        double c = ceil(b);
-        totalparts += c;
+        qint64 size = cachedSizes.value(filepath, -1);
+        if (size < 0) {
+            size = QFileInfo(filepath).size();
+        }
+        totalparts += (size + 102399) / 102400;
     }
-    return totalparts;
+    return static_cast<int>(totalparts);
 }
 
 QStringList HasherCoordinator::getFilesNeedingHash()
@@ -811,59 +852,97 @@ void HasherCoordinator::processPendingHashedFiles()
             tasksToProcess.append(m_pendingHashedFilesQueue.takeLast());
         }
     }
-    
-    // Process tasks outside the mutex lock
-    // Order doesn't matter - each task is an independent set of API calls (LocalIdentify, File, MylistAdd)
-    for (const HashingTask &task : tasksToProcess) {
-        // Mark as hashed in UI (use pre-allocated color object)
-        m_hashes->item(task.rowIndex(), 0)->setBackground(m_hashedFileColor);
-        m_hashes->item(task.rowIndex(), 1)->setText("1");
-        
-        // Update hash in database with status=1
-        m_adbapi->updateLocalFileHash(task.filePath(), task.hash(), 1);
-        
-        // If adding to mylist, perform API calls (API methods handle auth internally)
-        if (task.addToMylist()) {
-            // Perform LocalIdentify
-            std::bitset<2> li = m_adbapi->LocalIdentify(task.fileSize(), task.hash());
-            
+
+    if (!tasksToProcess.isEmpty()) {
+        // Batch all hash/size/status updates in one transaction instead of one
+        // autocommit per file.
+        QList<QPair<QString, QString>> pathHashPairs;
+        QHash<QString, qint64> sizes;
+        pathHashPairs.reserve(tasksToProcess.size());
+        sizes.reserve(tasksToProcess.size());
+        QList<QPair<qint64, QString>> sizeHashPairs;
+        QStringList status2Paths;
+
+        for (const HashingTask &task : tasksToProcess) {
+            pathHashPairs.append(qMakePair(task.filePath(), task.hash()));
+            sizes.insert(task.filePath(), task.fileSize());
+            if (task.addToMylist()) {
+                sizeHashPairs.append(qMakePair(task.fileSize(), task.hash()));
+            }
+        }
+
+        m_adbapi->batchUpdateLocalFileHashesWithSizes(pathHashPairs, sizes, 1);
+
+        QMap<QString, std::bitset<2>> identifyResults;
+        if (!sizeHashPairs.isEmpty()) {
+            identifyResults = m_adbapi->batchLocalIdentify(sizeHashPairs);
+        }
+
+        // Process tasks outside the mutex lock
+        // Order doesn't matter - each task is an independent set of API calls
+        for (const HashingTask &task : tasksToProcess) {
+            const int row = task.rowIndex();
+            if (row < 0 || row >= m_hashes->rowCount()) {
+                continue;
+            }
+
+            // Mark as hashed in UI (use pre-allocated color object)
+            if (QTableWidgetItem *nameItem = m_hashes->item(row, 0)) {
+                nameItem->setBackground(m_hashedFileColor);
+            }
+            if (QTableWidgetItem *progressItem = m_hashes->item(row, 1)) {
+                progressItem->setText("1");
+            } else {
+                m_hashes->setItem(row, 1, new QTableWidgetItem("1"));
+            }
+
+            if (!task.addToMylist()) {
+                LOG(QString("Skipping API processing for already-hashed file: %1 (addToMylist=false)").arg(task.filename()));
+                continue;
+            }
+
+            const QString key = QString("%1:%2").arg(task.fileSize()).arg(task.hash());
+            const std::bitset<2> li = identifyResults.value(key);
+
             // Update UI with LocalIdentify results
-            m_hashes->item(task.rowIndex(), 3)->setText(QString((li[AniDBApi::LI_FILE_IN_DB])?"1":"0"));
-            
+            m_hashes->item(row, 3)->setText(QString((li[AniDBApi::LI_FILE_IN_DB])?"1":"0"));
+
             QString tag;
-            if(li[AniDBApi::LI_FILE_IN_DB] == 0) {
+            if (li[AniDBApi::LI_FILE_IN_DB] == 0) {
                 tag = m_adbapi->File(task.fileSize(), task.hash());
-                m_hashes->item(task.rowIndex(), 5)->setText(tag);
+                m_hashes->item(row, 5)->setText(tag);
                 // File info not in local DB yet - File() API call queued to fetch from AniDB
                 // Status will be updated to 2 when subsequent MylistAdd completes (via UpdateLocalPath)
             } else {
-                m_hashes->item(task.rowIndex(), 5)->setText("0");
+                m_hashes->item(row, 5)->setText("0");
                 // File is in local DB (previously fetched from AniDB)
-                // Update status to 2 (in anidb) to prevent re-detection
-                m_adbapi->UpdateLocalFileStatus(task.filePath(), 2);
+                // Collect for one batched status update below.
+                status2Paths.append(task.filePath());
             }
 
-            m_hashes->item(task.rowIndex(), 4)->setText(QString((li[AniDBApi::LI_FILE_IN_MYLIST])?"1":"0"));
-            if(li[AniDBApi::LI_FILE_IN_MYLIST] == 0) {
+            m_hashes->item(row, 4)->setText(QString((li[AniDBApi::LI_FILE_IN_MYLIST])?"1":"0"));
+            if (li[AniDBApi::LI_FILE_IN_MYLIST] == 0) {
                 // Use settings from the task
                 int markWatched = task.useUserSettings() ? task.markWatchedState() : Qt::Unchecked;
                 int fileState = task.useUserSettings() ? task.fileState() : 1;
                 tag = m_adbapi->MylistAdd(task.fileSize(), task.hash(), markWatched, fileState, m_storage->text());
-                m_hashes->item(task.rowIndex(), 6)->setText(tag);
+                m_hashes->item(row, 6)->setText(tag);
                 // Status will be updated when MylistAdd completes (via UpdateLocalPath)
             } else {
-                m_hashes->item(task.rowIndex(), 6)->setText("0");
+                m_hashes->item(row, 6)->setText("0");
                 // File already in mylist - link the local_file and update status
                 int lid = m_adbapi->LinkLocalFileToMylist(task.fileSize(), task.hash(), task.filePath());
                 if (lid > 0) {
                     LOG(QString("Already-hashed file linked to mylist, emitting signal for lid=%1").arg(lid));
                     emit fileLinkedToMylist(lid);
                 } else {
-                    m_adbapi->UpdateLocalFileStatus(task.filePath(), 2);
+                    status2Paths.append(task.filePath());
                 }
             }
-        } else {
-            LOG(QString("Skipping API processing for already-hashed file: %1 (addToMylist=false)").arg(task.filename()));
+        }
+
+        if (!status2Paths.isEmpty()) {
+            m_adbapi->batchUpdateLocalFileStatus(status2Paths, 2);
         }
     }
     
@@ -872,7 +951,11 @@ void HasherCoordinator::processPendingHashedFiles()
         QMutexLocker locker(&m_deferredProcessingMutex);
         if (m_pendingHashedFilesQueue.isEmpty()) {
             m_hashedFilesProcessingTimer->stop();
-            LOG("Finished processing all already-hashed files");
+            if (!tasksToProcess.isEmpty()) {
+                LOG("Finished processing all already-hashed files");
+            }
         }
     }
+
+    maybeEmitHashingFinished();
 }

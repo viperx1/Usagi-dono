@@ -24,32 +24,44 @@ void DirectoryScanWorker::scan()
 {
     QStringList newFiles;
     QStringList deletedFiles;
+    QHash<QString, qint64> newFileSizes;
+    QStringList directories;
     
     if (m_directory.isEmpty() || !QDir(m_directory).exists()) {
-        emit scanComplete(newFiles, deletedFiles);
+        emit scanComplete(newFiles, deletedFiles, newFileSizes, directories);
         return;
     }
     
     // Scan for all files in the directory (no extension filtering - let API decide)
     QSet<QString> currentFiles;
+    currentFiles.reserve(m_processedFiles.size() + m_knownFiles.size());
+    QSet<QString> currentDirs;
     QDirIterator it(m_directory, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
     
     while (it.hasNext()) {
-        QString filePath = it.next();
-        QFileInfo fileInfo(filePath);
+        const QString filePath = it.next();
         currentFiles.insert(filePath);
+        const int slashIndex = qMax(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+        if (slashIndex > 0) {
+            currentDirs.insert(filePath.left(slashIndex));
+        }
         
         // Skip if already processed
         if (m_processedFiles.contains(filePath)) {
             continue;
         }
         
+        // Reuse the iterator's cached file info instead of constructing a new
+        // QFileInfo from the path (avoids a second filesystem lookup per file).
+        const qint64 fileSize = it.fileInfo().size();
+        
         // Skip empty files
-        if (fileInfo.size() == 0) {
+        if (fileSize == 0) {
             continue;
         }
         
         newFiles.append(filePath);
+        newFileSizes.insert(filePath, fileSize);
     }
     
     // Detect deleted files: known files that no longer exist on disk
@@ -59,7 +71,12 @@ void DirectoryScanWorker::scan()
         }
     }
     
-    emit scanComplete(newFiles, deletedFiles);
+    directories.reserve(currentDirs.size());
+    for (const QString &dir : currentDirs) {
+        directories.append(dir);
+    }
+    
+    emit scanComplete(newFiles, deletedFiles, newFileSizes, directories);
 }
 
 // DirectoryWatcher implementation
@@ -224,9 +241,12 @@ void DirectoryWatcher::scanDirectory()
     
     // Connect signals
     connect(m_scanThread, &QThread::started, worker, &DirectoryScanWorker::scan);
-    connect(worker, &DirectoryScanWorker::scanComplete, this, [this](const QStringList &newFiles, const QStringList &deletedFiles) {
+    connect(worker, &DirectoryScanWorker::scanComplete, this,
+            [this](const QStringList &newFiles, const QStringList &deletedFiles,
+                   const QHash<QString, qint64> &newFileSizes,
+                   const QStringList &directories) {
         m_scanInProgress = false;
-        onScanComplete(newFiles, deletedFiles);
+        onScanComplete(newFiles, deletedFiles, newFileSizes, directories);
     });
     connect(worker, &DirectoryScanWorker::scanComplete, m_scanThread, &QThread::quit);
     connect(m_scanThread, &QThread::finished, worker, &QObject::deleteLater);
@@ -235,8 +255,24 @@ void DirectoryWatcher::scanDirectory()
     m_scanThread->start();
 }
 
-void DirectoryWatcher::onScanComplete(const QStringList &newFiles, const QStringList &deletedFiles)
+void DirectoryWatcher::onScanComplete(const QStringList &newFiles, const QStringList &deletedFiles,
+                                      const QHash<QString, qint64> &newFileSizes,
+                                      const QStringList &directories)
 {
+    const QStringList watchedFilesList = m_watcher->files();
+    const QSet<QString> currentlyWatchedFiles(watchedFilesList.begin(), watchedFilesList.end());
+    const QStringList watchedDirsList = m_watcher->directories();
+    const QSet<QString> currentlyWatchedDirs(watchedDirsList.begin(), watchedDirsList.end());
+
+    // Watch directories rather than every individual file. This keeps deletion
+    // detection working while avoiding tens of thousands of per-file watcher
+    // registrations on large collections (e.g. 8k+ files in 142 directories).
+    for (const QString &dir : directories) {
+        if (!currentlyWatchedDirs.contains(dir)) {
+            m_watcher->addPath(dir);
+        }
+    }
+
     // Handle deleted files
     if (!deletedFiles.isEmpty()) {
         LOG(QString("DirectoryWatcher: Detected %1 deleted file(s)").arg(deletedFiles.size()));
@@ -249,11 +285,18 @@ void DirectoryWatcher::onScanComplete(const QStringList &newFiles, const QString
             }
         }
         
-        // Remove deleted files from file watcher
+        // Remove deleted files from file watcher in one batch. Previously this
+        // called m_watcher->files().contains() for every deleted path, which is
+        // O(deleted * watched) string comparisons.
+        QStringList watchedDeleted;
+        watchedDeleted.reserve(deletedFiles.size());
         for (const QString &filePath : deletedFiles) {
-            if (m_watcher->files().contains(filePath)) {
-                m_watcher->removePath(filePath);
+            if (currentlyWatchedFiles.contains(filePath)) {
+                watchedDeleted.append(filePath);
             }
+        }
+        if (!watchedDeleted.isEmpty()) {
+            m_watcher->removePaths(watchedDeleted);
         }
         
         emit filesDeleted(deletedFiles);
@@ -279,36 +322,11 @@ void DirectoryWatcher::onScanComplete(const QStringList &newFiles, const QString
     }
     LOG("DirectoryWatcher: Finished adding files to m_processedFiles set");
     
-    // Add files to watcher to monitor for changes
-    QStringList watchedFilesList = m_watcher->files();
-    QSet<QString> currentlyWatchedFiles(watchedFilesList.begin(), watchedFilesList.end());
-    for (const QString &filePath : newFiles) {
-        if (!currentlyWatchedFiles.contains(filePath)) {
-            m_watcher->addPath(filePath);
-        }
-    }
-    
     // Save to database if available
     QSqlDatabase db = QSqlDatabase::database();
     if (db.isValid() && db.isOpen()) {
         LOG(QString("DirectoryWatcher: Starting to save %1 files to database").arg(newFiles.size()));
-        
-        // Use transaction for batch insert - much faster than individual commits
-        bool useTransaction = db.transaction();
-        if (!useTransaction) {
-            LOG("DirectoryWatcher: Failed to start transaction, will use individual commits: " + db.lastError().text());
-        }
-        
-        for (const QString &filePath : newFiles) {
-            saveProcessedFile(filePath);
-        }
-        
-        if (useTransaction) {
-            if (!db.commit()) {
-                LOG("DirectoryWatcher: Failed to commit transaction: " + db.lastError().text());
-            }
-        }
-        
+        saveProcessedFiles(newFiles, newFileSizes);
         LOG("DirectoryWatcher: Finished saving files to database");
     }
     
@@ -325,14 +343,11 @@ void DirectoryWatcher::loadProcessedFiles()
         return;
     }
     
-    QSqlQuery query(db);
-    
-    // Query only files that have been checked by API (status >= 2)
+    // Load all known files in one pass. Status >= 2 means fully checked by API
+    // (processed), status < 2 means known but not yet fully processed.
     // Status: 0=not hashed, 1=hashed but not checked by API, 2=in anidb, 3=not in anidb
-    // Files with status=1 need to be detected so they can be checked against API
-    bool querySuccess = query.exec("SELECT path FROM local_files WHERE status >= 2");
-    
-    if (!querySuccess) {
+    QSqlQuery query(db);
+    if (!query.exec("SELECT path, status FROM local_files")) {
         LOG(QString("DirectoryWatcher: Failed to query local_files table: %1")
                     .arg(query.lastError().text()));
         return;
@@ -341,54 +356,52 @@ void DirectoryWatcher::loadProcessedFiles()
     while (query.next()) {
         QString filePath = query.value(0).toString();
         if (!filePath.isEmpty()) {
-            m_processedFiles.insert(filePath);
             m_knownFiles.insert(filePath);
-        }
-    }
-    
-    // Also load all other known files (any status) for deletion tracking
-    // Status 0=not hashed, 1=hashed but not checked by API
-    // These files are known to exist but not yet fully processed
-    QSqlQuery knownQuery(db);
-    bool knownQuerySuccess = knownQuery.exec("SELECT path FROM local_files WHERE status < 2");
-    
-    if (!knownQuerySuccess) {
-        LOG(QString("DirectoryWatcher: Failed to query known files: %1")
-                    .arg(knownQuery.lastError().text()));
-        return;
-    }
-    
-    while (knownQuery.next()) {
-        QString filePath = knownQuery.value(0).toString();
-        if (!filePath.isEmpty()) {
-            m_knownFiles.insert(filePath);
+            if (query.value(1).toInt() >= 2) {
+                m_processedFiles.insert(filePath);
+            }
         }
     }
 }
 
-void DirectoryWatcher::saveProcessedFile(const QString &filePath)
+void DirectoryWatcher::saveProcessedFiles(const QStringList &filePaths,
+                                          const QHash<QString, qint64> &fileSizes)
 {
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isValid() || !db.isOpen()) {
-        LOG("DirectoryWatcher: Database not available, cannot save processed file");
+        LOG("DirectoryWatcher: Database not available, cannot save processed files");
         return;
     }
-    
+    if (filePaths.isEmpty()) {
+        return;
+    }
+
+    // Use one transaction and one reused prepared statement for the whole batch.
+    // File sizes come from the scan worker so we avoid re-stat'ing every file.
+    const bool useTransaction = db.transaction();
+    if (!useTransaction) {
+        LOG("DirectoryWatcher: Failed to start transaction, will use individual commits: " + db.lastError().text());
+    }
+
     QSqlQuery query(db);
-    
-    QFileInfo fileInfo(filePath);
-    QString filename = fileInfo.fileName();
-    qint64 fileSize = fileInfo.size();
-    
-    // Insert into local_files table with status=0 (not checked)
-    // Include file size for duplicate detection
-    // Use parameterized query to prevent SQL injection
     query.prepare("INSERT OR IGNORE INTO local_files (path, filename, file_size, status) VALUES (?, ?, ?, 0)");
-    query.addBindValue(filePath);
-    query.addBindValue(filename);
-    query.addBindValue(fileSize);
-    
-    if (!query.exec()) {
-        LOG("DirectoryWatcher: Failed to save processed file: " + query.lastError().text());
+
+    for (const QString &filePath : filePaths) {
+        const int slashIndex = qMax(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+        QString filename = (slashIndex >= 0) ? filePath.mid(slashIndex + 1) : filePath;
+        const qint64 fileSize = fileSizes.value(filePath, -1);
+
+        query.bindValue(0, filePath);
+        query.bindValue(1, filename);
+        query.bindValue(2, fileSize);
+        if (!query.exec()) {
+            LOG("DirectoryWatcher: Failed to save processed file: " + query.lastError().text());
+        }
+    }
+
+    if (useTransaction) {
+        if (!db.commit()) {
+            LOG("DirectoryWatcher: Failed to commit transaction: " + db.lastError().text());
+        }
     }
 }
