@@ -2722,16 +2722,14 @@ void unknown_files_::updateVisibleCellWidgets(bool force)
     }
 
     for (int row = first; row <= last && row < rows; ++row) {
-        const int y = rowViewportPosition(row);
-        const int h = rowHeight(row);
         for (int col = 0; col < columnCount(); ++col) {
             QWidget *widget = cellWidget(row, col);
             if (!widget) {
                 continue;
             }
-            const int x = columnViewportPosition(col);
-            const int w = columnWidth(col);
-            widget->setGeometry(x, y, w, h);
+            // Use visualRect() so the view's layout (including header section
+            // sizes and scroll offsets) is executed before positioning.
+            widget->setGeometry(visualRect(model()->index(row, col)));
             if (widget->isHidden()) {
                 widget->show();
             }
@@ -2755,14 +2753,12 @@ void unknown_files_::applyCellWidgetVisibilityForRow(int row)
     const bool visible = isVisible() && m_firstVisibleRow >= 0
         && row >= m_firstVisibleRow && row <= m_lastVisibleRow;
     if (visible) {
-        const int y = rowViewportPosition(row);
-        const int h = rowHeight(row);
         for (int col = 0; col < columnCount(); ++col) {
             QWidget *widget = cellWidget(row, col);
             if (!widget) {
                 continue;
             }
-            widget->setGeometry(columnViewportPosition(col), y, columnWidth(col), h);
+            widget->setGeometry(visualRect(model()->index(row, col)));
             if (widget->isHidden()) {
                 widget->show();
             }
