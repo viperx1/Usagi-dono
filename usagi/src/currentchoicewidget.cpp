@@ -14,6 +14,7 @@
 #include <QScrollArea>
 #include <QFrame>
 #include <QSqlDatabase>
+#include <QSqlError>
 #include <QSqlQuery>
 #include <QHash>
 #include <algorithm>
@@ -501,6 +502,9 @@ void CurrentChoiceWidget::populateGroupPreferences()
                     names.insert(gid, name);
                 }
             }
+        } else {
+            LOG(QString("CurrentChoiceWidget: failed to load group names: %1")
+                .arg(q.lastError().text()));
         }
     }
     auto nameFor = [&names](int gid) -> QString {
@@ -550,6 +554,10 @@ void CurrentChoiceWidget::populateGroupPreferences()
             QString("%1 direct preference(s), %2 ranked group(s)")
                 .arg(edges.size()).arg(levels.size()));
     }
+    LOG(QString("CurrentChoiceWidget: group preferences loaded db='%1' edges=%2 rankedGroups=%3")
+        .arg(db.databaseName())
+        .arg(edges.size())
+        .arg(levels.size()));
     m_clearGroupPrefsButton->setEnabled(!edges.isEmpty());
 }
 

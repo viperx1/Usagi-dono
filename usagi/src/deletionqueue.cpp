@@ -49,8 +49,8 @@ void DeletionQueue::rebuild()
         return;
     }
 
-    LOG(QString("DeletionQueue::rebuild() db connection='%1' driver='%2'")
-        .arg(db.connectionName(), db.driverName()));
+    LOG(QString("DeletionQueue::rebuild() db connection='%1' driver='%2' path='%3'")
+        .arg(db.connectionName(), db.driverName(), db.databaseName()));
 
     QSqlQuery q(db);
     // Fetch all local files with non-null paths (i.e. files that exist on disk)
@@ -248,6 +248,8 @@ DeletionChoicePrompt DeletionQueue::getChoice() const
                 && top.gid > 0 && partner.gid > 0
                 && top.gid != partner.gid;
             if (sameEpisodeGroupPair) {
+                LOG(QString("DeletionQueue: group_preference prompt eligible lid=%1 (gid=%2) vs lid=%3 (gid=%4) eid=%5")
+                    .arg(top.lid).arg(top.gid).arg(partner.lid).arg(partner.gid).arg(top.eid));
                 prompt.b = partner;
                 prompt.target = QStringLiteral("group_preference");
                 prompt.reason = QStringLiteral(

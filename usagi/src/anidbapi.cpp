@@ -65,6 +65,7 @@ AniDBApi::AniDBApi(QString client_, int clientver_)
 		
 		db.setDatabaseName(dbPath);
 	}
+	LOG(QString("AniDBApi: database path='%1'").arg(db.databaseName()));
 	QSqlQuery query;
 
     aes_key = "8fsd789f7sd7f6sd78695g35345g34gf4";

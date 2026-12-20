@@ -18,14 +18,20 @@ void GroupPreferenceManager::ensureTablesExist()
     }
 
     QSqlQuery q(db);
-    q.exec("CREATE TABLE IF NOT EXISTS group_preferences ("
+    if (!q.exec("CREATE TABLE IF NOT EXISTS group_preferences ("
            "higher_gid INTEGER NOT NULL,"
            "lower_gid INTEGER NOT NULL,"
            "chosen_at INTEGER,"
            "PRIMARY KEY(higher_gid, lower_gid)"
-           ")");
-    q.exec("CREATE INDEX IF NOT EXISTS idx_group_preferences_lower "
-           "ON group_preferences(lower_gid)");
+           ")")) {
+        LOG(QString("GroupPreferenceManager: failed to create group_preferences table: %1")
+            .arg(q.lastError().text()));
+    }
+    if (!q.exec("CREATE INDEX IF NOT EXISTS idx_group_preferences_lower "
+           "ON group_preferences(lower_gid)")) {
+        LOG(QString("GroupPreferenceManager: failed to create group_preferences index: %1")
+            .arg(q.lastError().text()));
+    }
 }
 
 QList<QPair<int, int>> GroupPreferenceManager::loadEdges() const
@@ -36,10 +42,13 @@ QList<QPair<int, int>> GroupPreferenceManager::loadEdges() const
         return edges;
     }
     QSqlQuery q(db);
-    if (q.exec("SELECT higher_gid, lower_gid FROM group_preferences")) {
-        while (q.next()) {
-            edges.append(qMakePair(q.value(0).toInt(), q.value(1).toInt()));
-        }
+    if (!q.exec("SELECT higher_gid, lower_gid FROM group_preferences")) {
+        LOG(QString("GroupPreferenceManager: failed to load group_preferences: %1")
+            .arg(q.lastError().text()));
+        return edges;
+    }
+    while (q.next()) {
+        edges.append(qMakePair(q.value(0).toInt(), q.value(1).toInt()));
     }
     return edges;
 }
@@ -114,20 +123,39 @@ void GroupPreferenceManager::saveEdges(const QList<QPair<int, int>> &edges)
         return;
     }
     if (!db.transaction()) {
+        LOG(QString("GroupPreferenceManager: failed to start save transaction: %1")
+            .arg(db.lastError().text()));
         return;
     }
     QSqlQuery q(db);
-    q.exec("DELETE FROM group_preferences");
-    q.prepare("INSERT OR REPLACE INTO group_preferences "
-              "(higher_gid, lower_gid, chosen_at) VALUES (?, ?, ?)");
+    if (!q.exec("DELETE FROM group_preferences")) {
+        LOG(QString("GroupPreferenceManager: failed to clear group_preferences: %1")
+            .arg(q.lastError().text()));
+        db.rollback();
+        return;
+    }
+    if (!q.prepare("INSERT OR REPLACE INTO group_preferences "
+              "(higher_gid, lower_gid, chosen_at) VALUES (?, ?, ?)")) {
+        LOG(QString("GroupPreferenceManager: failed to prepare insert: %1")
+            .arg(q.lastError().text()));
+        db.rollback();
+        return;
+    }
     const qint64 now = QDateTime::currentSecsSinceEpoch();
     for (const auto &edge : edges) {
         q.addBindValue(edge.first);
         q.addBindValue(edge.second);
         q.addBindValue(now);
-        q.exec();
+        if (!q.exec()) {
+            LOG(QString("GroupPreferenceManager: failed to save %1 > %2: %3")
+                .arg(edge.first).arg(edge.second).arg(q.lastError().text()));
+            db.rollback();
+            return;
+        }
     }
     if (!db.commit()) {
+        LOG(QString("GroupPreferenceManager: failed to commit save transaction: %1")
+            .arg(db.lastError().text()));
         db.rollback();
     }
 }
