@@ -71,6 +71,9 @@ public:
      */
     const QMap<int, LocalFileInfo>& getFilesData() const { return m_filesData; }
     
+    // Defer expensive per-row completer creation until the user focuses a cell.
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
     // File Management Methods
     /**
      * @brief Insert a new unknown file row into the table

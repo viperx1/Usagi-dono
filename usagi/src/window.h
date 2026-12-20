@@ -18,6 +18,7 @@
 #include <QtWidgets/QTableWidget>
 #include <QtWidgets/QBoxLayout>
 #include <QtWidgets/QTextEdit>
+#include <QtWidgets/QPlainTextEdit>
 #include <QtWidgets/QProgressBar>
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
@@ -359,7 +360,7 @@ private:
 	bool isCheckingNotifications;
 
 	// page log
-	QTextEdit *logOutput;
+	QPlainTextEdit *logOutput;
 
 	// page apitester
     QLineEdit *apitesterInput;

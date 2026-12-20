@@ -1126,7 +1126,13 @@ Window::Window()
     });
 
     // page log
-    logOutput = new QTextEdit;
+    // QPlainTextEdit is optimized for large append-only logs; QTextEdit layout
+    // became exponentially slower and blocked the main loop for tens of seconds.
+    logOutput = new QPlainTextEdit;
+    logOutput->setReadOnly(true);
+    logOutput->setUndoRedoEnabled(false);
+    logOutput->setLineWrapMode(QPlainTextEdit::NoWrap);
+    logOutput->setMaximumBlockCount(5000);
     pageLog->addWidget(logOutput);
 
 	// page apitester
@@ -2031,6 +2037,10 @@ void Window::continueMylistLoadingAfterPreload()
     const MainThreadPhaseGuard phaseGuard("Window::continueMylistLoadingAfterPreload");
     LOG("[Virtual Scrolling] Comprehensive card data preload complete");
 
+    // Restore saved filter/sort settings before deciding whether all anime
+    // titles need to be preloaded (inMyListOnly comes from the sidebar).
+    restoreMylistSorting();
+
     // Build chains from all cached data BEFORE applying any filters
     buildChainsWithLogging();
 
@@ -2207,9 +2217,6 @@ void Window::processNextAlternativeTitlesChunk()
 void Window::continueMylistLoadingAfterAltTitles()
 {
     const MainThreadPhaseGuard phaseGuard("Window::continueMylistLoadingAfterAltTitles");
-
-    // Restore filter settings first
-    restoreMylistSorting();
 
     // Apply current filters, then sorting
     // (sorting must happen after filtering to preserve sort order on filtered results)
@@ -2712,7 +2719,7 @@ void Window::getNotifyLogAppend(QString str)
 			}
 			QString chunk = m_pendingLogBuffer;
 			m_pendingLogBuffer.clear();
-			logOutput->append(chunk);
+			logOutput->appendPlainText(chunk);
 		});
 	}
 	if (!m_pendingLogBuffer.isEmpty()) {

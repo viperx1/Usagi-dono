@@ -102,6 +102,21 @@ void UnknownFilesManager::reindexFilesData(int removedRow)
     m_filesData = newMap;
 }
 
+bool UnknownFilesManager::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::FocusIn) {
+        QLineEdit *edit = qobject_cast<QLineEdit *>(watched);
+        if (edit && !edit->completer() && !m_cachedAnimeTitles.isEmpty()) {
+            QCompleter *completer = new QCompleter(m_cachedAnimeTitles, edit);
+            completer->setCaseSensitivity(Qt::CaseInsensitive);
+            completer->setFilterMode(Qt::MatchContains);
+            edit->setCompleter(completer);
+            edit->removeEventFilter(this);
+        }
+    }
+    return QObject::eventFilter(watched, event);
+}
+
 void UnknownFilesManager::insertFile(const QString& filename, const QString& filepath, const QString& hash, qint64 size)
 {
     // Check if file exists before adding to table
@@ -127,12 +142,10 @@ void UnknownFilesManager::insertFile(const QString& filename, const QString& fil
     QLineEdit *animeSearch = new QLineEdit();
     animeSearch->setPlaceholderText("Search anime title...");
     
-    // Set up autocomplete with cached titles
-    if(!m_cachedAnimeTitles.isEmpty()) {
-        QCompleter *completer = new QCompleter(m_cachedAnimeTitles, animeSearch);
-        completer->setCaseSensitivity(Qt::CaseInsensitive);
-        completer->setFilterMode(Qt::MatchContains);
-        animeSearch->setCompleter(completer);
+    // Defer autocomplete model creation until this cell is focused; creating
+    // a QCompleter with ~90k titles for every row is extremely expensive.
+    if (!m_cachedAnimeTitles.isEmpty()) {
+        animeSearch->installEventFilter(this);
     }
     
     m_tableWidget->setCellWidget(row, 1, animeSearch);
