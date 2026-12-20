@@ -12,3 +12,7 @@ Procedural choices are tiers 0–3: obvious, unscored deletions for files with n
   - WSL/Linux equivalent: `/mnt/c/Users/<user>/AppData/Roaming/Usagi-dono/usagi.log`
 - Runtime `LOG(...)` output is emitted to the UI Log tab and console; `usagi.log` only receives crash-handler messages. Runtime instrumentation now also logs the database path at AniDBApi initialization and `DeletionQueue::rebuild()`.
 
+## Runtime log access
+
+Use the exact paths above directly. Do **not** run `find` or glob searches across `AppData` or the filesystem to locate the database or logs. Runtime `LOG(...)` output is not persisted to disk — read the UI Log tab or the running process's console (for example, attach to its Windows console buffer); `usagi.log` contains only crash-handler output.
+
