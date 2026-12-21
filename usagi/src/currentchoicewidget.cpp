@@ -60,6 +60,11 @@ void CurrentChoiceWidget::refresh()
         } else {
             populateAvsBSingleConfirmation(choice.a, choice.reason);
         }
+    } else if (!m_queue.candidates().isEmpty()) {
+        // The queue has work to do, but the next item is procedural or a
+        // confident learned-preference pick, so no user choice is required.
+        // Show it as a read-only preview instead of claiming nothing is pending.
+        populateAutoCandidatePreview(m_queue.candidates().first());
     } else {
         clearAvsB();
     }
@@ -474,6 +479,39 @@ void CurrentChoiceWidget::populateAvsBReadOnly(const DeletionHistoryEntry &entry
     m_deleteBButton->setVisible(false);
     m_skipButton->setVisible(false);
     m_backToQueueButton->setVisible(true);
+}
+
+void CurrentChoiceWidget::populateAutoCandidatePreview(const DeletionCandidate &candidate)
+{
+    clearCards();
+    m_currentALid = -1;
+    m_currentBLid = -1;
+    m_currentA = candidate;
+    m_currentB = DeletionCandidate();
+    m_currentTarget.clear();
+    m_currentPromptReason.clear();
+    m_readOnlyMode = true;
+
+    QString status = QStringLiteral("No choice needed \u2014 next item is auto-deleted");
+    if (candidate.tier < DeletionTier::LEARNED_PREFERENCE) {
+        status += QString("\nProcedural tier: %1").arg(formatTier(candidate.tier));
+    } else {
+        status += QStringLiteral("\nLearned preference: trained and confident");
+    }
+    if (!candidate.reason.isEmpty()) {
+        status += QString("\n%1").arg(candidate.reason);
+    }
+    m_avsbStatusLabel->setText(status);
+    showCardForSide(candidate.aid, m_sideALayout, m_cardA);
+    m_infoALabel->setText(QString("[Next] %1\n%2")
+                          .arg(candidate.filePath, formatFileDetails(candidate)));
+    m_infoBLabel->setText("");
+    updateGroupPreferenceButtons(candidate, nullptr);
+
+    m_deleteAButton->setVisible(false);
+    m_deleteBButton->setVisible(false);
+    m_skipButton->setVisible(false);
+    m_backToQueueButton->setVisible(false);
 }
 
 void CurrentChoiceWidget::clearAvsB()

@@ -90,6 +90,7 @@ private:
     void populateAvsB(const DeletionCandidate &a, const DeletionCandidate &b,
                       const QString &target, const QString &promptReason);
     void populateAvsBReadOnly(const DeletionHistoryEntry &entry);
+    void populateAutoCandidatePreview(const DeletionCandidate &candidate);
     void populateAvsBSingleConfirmation(const DeletionCandidate &candidate,
                                         const QString &promptReason);
     void populateWeights();
