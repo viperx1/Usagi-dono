@@ -170,9 +170,11 @@ if(WIN32)
     # Only dbghelp for crash logging
     target_link_libraries(usagi PRIVATE dbghelp)
     
-    # Force console subsystem
+    # Build as a GUI application so launching usagi.exe does not open a
+    # background console window. Runtime logs remain in the UI Log tab.
+    set_target_properties(usagi PROPERTIES WIN32_EXECUTABLE TRUE)
     target_link_options(usagi PRIVATE
-        "-Wl,--subsystem,console"
+        "-Wl,--subsystem,windows"
     )
 endif()
 
