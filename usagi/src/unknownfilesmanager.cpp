@@ -126,7 +126,7 @@ void UnknownFilesManager::insertFile(const QString& filename, const QString& fil
 {
     // Check if file exists before adding to table
     if (verifyExists && !QFile::exists(filepath)) {
-        emit logMessage(QString("Skipping missing file, not adding to unknown files: %1").arg(filepath));
+        LOG(QString("Skipping missing file, not adding to unknown files: %1").arg(filepath));
         return;
     }
     
@@ -217,46 +217,46 @@ void UnknownFilesManager::insertFile(const QString& filename, const QString& fil
     
     // Connect "Not Anime" button
     connect(notAnimeButton, &QPushButton::clicked, this, [this, filepath]() {
-        emit logMessage("Not Anime button clicked");
-        emit logMessage(QString("Not Anime button filepath: %1").arg(filepath));
+        LOG("Not Anime button clicked");
+        LOG(QString("Not Anime button filepath: %1").arg(filepath));
         
         int currentRow = findRowByFilepath(filepath);
-        emit logMessage(QString("Not Anime button found row: %1").arg(currentRow));
+        LOG(QString("Not Anime button found row: %1").arg(currentRow));
         
         if(currentRow >= 0) {
             onNotAnimeClicked(currentRow);
         } else {
-            emit logMessage("ERROR: Could not find row for filepath");
+            LOG("ERROR: Could not find row for filepath");
         }
     });
     
     // Connect "Re-check" button
     connect(recheckButton, &QPushButton::clicked, this, [this, filepath]() {
-        emit logMessage("Re-check button clicked");
-        emit logMessage(QString("Re-check button filepath: %1").arg(filepath));
+        LOG("Re-check button clicked");
+        LOG(QString("Re-check button filepath: %1").arg(filepath));
         
         int currentRow = findRowByFilepath(filepath);
-        emit logMessage(QString("Re-check button found row: %1").arg(currentRow));
+        LOG(QString("Re-check button found row: %1").arg(currentRow));
         
         if(currentRow >= 0) {
             onRecheckClicked(currentRow);
         } else {
-            emit logMessage("ERROR: Could not find row for filepath");
+            LOG("ERROR: Could not find row for filepath");
         }
     });
     
     // Connect "Delete" button
     connect(deleteButton, &QPushButton::clicked, this, [this, filepath]() {
-        emit logMessage("Delete button clicked");
-        emit logMessage(QString("Delete button filepath: %1").arg(filepath));
+        LOG("Delete button clicked");
+        LOG(QString("Delete button filepath: %1").arg(filepath));
         
         int currentRow = findRowByFilepath(filepath);
-        emit logMessage(QString("Delete button found row: %1").arg(currentRow));
+        LOG(QString("Delete button found row: %1").arg(currentRow));
         
         if(currentRow >= 0) {
             onDeleteClicked(currentRow);
         } else {
-            emit logMessage("ERROR: Could not find row for filepath");
+            LOG("ERROR: Could not find row for filepath");
         }
     });
 
@@ -314,7 +314,7 @@ void UnknownFilesManager::onBindClicked(int row, const QString& epno)
 {
     if(!m_filesData.contains(row))
     {
-        emit logMessage(QString("Error: Unknown file data not found for row %1").arg(row));
+        LOG(QString("Error: Unknown file data not found for row %1").arg(row));
         return;
     }
     
@@ -322,19 +322,19 @@ void UnknownFilesManager::onBindClicked(int row, const QString& epno)
     
     if(fileInfo.selectedAid() <= 0)
     {
-        emit logMessage(QString("Error: Invalid anime selection for row %1").arg(row));
+        LOG(QString("Error: Invalid anime selection for row %1").arg(row));
         QMessageBox::warning(nullptr, "Invalid Selection", "Please select an anime before binding.");
         return;
     }
     
     if(epno.isEmpty())
     {
-        emit logMessage(QString("Error: Empty episode number for row %1").arg(row));
+        LOG(QString("Error: Empty episode number for row %1").arg(row));
         QMessageBox::warning(nullptr, "Invalid Episode", "Please enter an episode number.");
         return;
     }
     
-    emit logMessage(QString("Binding unknown file: %1 to anime %2, episode %3")
+    LOG(QString("Binding unknown file: %1 to anime %2, episode %3")
         .arg(fileInfo.filename())
         .arg(fileInfo.selectedAid())
         .arg(epno));
@@ -348,13 +348,13 @@ void UnknownFilesManager::onBindClicked(int row, const QString& epno)
     if(otherField.length() > 100)
     {
         otherField = otherField.left(97) + "...";
-        emit logMessage(QString("Truncated 'other' field to 100 chars for API compatibility"));
+        LOG(QString("Truncated 'other' field to 100 chars for API compatibility"));
     }
     
     // Add to mylist via API using generic parameter
     if(m_api->LoggedIn())
     {
-        emit logMessage(QString("Adding unknown file to mylist using generic: aid=%1, epno=%2")
+        LOG(QString("Adding unknown file to mylist using generic: aid=%1, epno=%2")
             .arg(fileInfo.selectedAid())
             .arg(epno));
         
@@ -379,7 +379,7 @@ void UnknownFilesManager::onBindClicked(int row, const QString& epno)
             m_containerWidget->hide();
         }
         
-        emit logMessage(QString("Successfully bound unknown file to anime %1, episode %2")
+        LOG(QString("Successfully bound unknown file to anime %1, episode %2")
             .arg(fileInfo.selectedAid())
             .arg(epno));
     }
@@ -394,13 +394,13 @@ void UnknownFilesManager::onNotAnimeClicked(int row)
 {
     if(!m_filesData.contains(row))
     {
-        emit logMessage(QString("Error: Unknown file data not found for row %1").arg(row));
+        LOG(QString("Error: Unknown file data not found for row %1").arg(row));
         return;
     }
     
     LocalFileInfo &fileInfo = m_filesData[row];
     
-    emit logMessage(QString("Marking file as not anime: %1").arg(fileInfo.filename()));
+    LOG(QString("Marking file as not anime: %1").arg(fileInfo.filename()));
     
     // Mark the file in local_files as not anime (binding_status 2)
     m_api->UpdateLocalFileBindingStatus(fileInfo.filepath(), 2);
@@ -421,14 +421,14 @@ void UnknownFilesManager::onRecheckClicked(int row)
 {
     if(!m_filesData.contains(row))
     {
-        emit logMessage(QString("Error: Unknown file data not found for row %1").arg(row));
+        LOG(QString("Error: Unknown file data not found for row %1").arg(row));
         return;
     }
     
     LocalFileInfo &fileInfo = m_filesData[row];
     
-    emit logMessage(QString("Re-checking file against AniDB: %1").arg(fileInfo.filename()));
-    emit logMessage(QString("Hash: %1, Size: %2").arg(fileInfo.hash()).arg(fileInfo.size()));
+    LOG(QString("Re-checking file against AniDB: %1").arg(fileInfo.filename()));
+    LOG(QString("Hash: %1, Size: %2").arg(fileInfo.hash()).arg(fileInfo.size()));
     
     // Emit signal to add file to hashes table for checking
     QFileInfo qFileInfo(fileInfo.filepath());
@@ -440,8 +440,8 @@ void UnknownFilesManager::onRecheckClicked(int row)
                                     m_hasherCoordinator->getHasherFileState()->currentIndex(), 
                                     m_hasherCoordinator->getStorage()->text());
     
-    emit logMessage(QString("Sent re-check request with tag: %1").arg(tag));
-    emit logMessage(QString("Re-check initiated for file: %1").arg(fileInfo.filename()));
+    LOG(QString("Sent re-check request with tag: %1").arg(tag));
+    LOG(QString("Re-check initiated for file: %1").arg(fileInfo.filename()));
     
     // Request hasher to start if not already running
     emit requestStartHasher();
@@ -451,13 +451,13 @@ void UnknownFilesManager::onDeleteClicked(int row)
 {
     if(!m_filesData.contains(row))
     {
-        emit logMessage(QString("Error: Unknown file data not found for row %1").arg(row));
+        LOG(QString("Error: Unknown file data not found for row %1").arg(row));
         return;
     }
     
     LocalFileInfo fileInfo = m_filesData[row];  // Copy to avoid invalidation
     
-    emit logMessage(QString("Delete button clicked for file: %1").arg(fileInfo.filename()));
+    LOG(QString("Delete button clicked for file: %1").arg(fileInfo.filename()));
     
     // Show confirmation dialog
     QMessageBox::StandardButton reply = QMessageBox::question(
@@ -473,7 +473,7 @@ void UnknownFilesManager::onDeleteClicked(int row)
     
     if(reply != QMessageBox::Yes)
     {
-        emit logMessage(QString("File deletion cancelled by user: %1").arg(fileInfo.filename()));
+        LOG(QString("File deletion cancelled by user: %1").arg(fileInfo.filename()));
         return;
     }
     
@@ -481,7 +481,7 @@ void UnknownFilesManager::onDeleteClicked(int row)
     QFile file(fileInfo.filepath());
     if(!file.exists())
     {
-        emit logMessage(QString("Error: File does not exist: %1").arg(fileInfo.filepath()));
+        LOG(QString("Error: File does not exist: %1").arg(fileInfo.filepath()));
         QMessageBox::warning(nullptr, "File Not Found", 
             QString("The file no longer exists:\n%1").arg(fileInfo.filepath()));
         
@@ -517,7 +517,7 @@ void UnknownFilesManager::onDeleteClicked(int row)
     // Delete the file
     if(file.remove())
     {
-        emit logMessage(QString("Successfully deleted file: %1").arg(fileInfo.filepath()));
+        LOG(QString("Successfully deleted file: %1").arg(fileInfo.filepath()));
         
         // Update database to mark file as deleted
         m_api->UpdateLocalFileStatus(fileInfo.filepath(), 4); // 4 = deleted
@@ -553,7 +553,7 @@ void UnknownFilesManager::onDeleteClicked(int row)
     }
     else
     {
-        emit logMessage(QString("Error: Failed to delete file: %1").arg(fileInfo.filepath()));
+        LOG(QString("Error: Failed to delete file: %1").arg(fileInfo.filepath()));
         QMessageBox::critical(nullptr, "Delete Failed", 
             QString("Failed to delete file:\n%1\n\nError: %2")
                 .arg(fileInfo.filepath(), file.errorString()));
@@ -598,11 +598,11 @@ void UnknownFilesManager::removeFileByPath(const QString& filepath, int fromRow)
 int UnknownFilesManager::rescanAndFilterFiles()
 {
     if (!m_hasherCoordinator) {
-        emit logMessage("Error: HasherCoordinator not available for filter check");
+        LOG("Error: HasherCoordinator not available for filter check");
         return 0;
     }
     
-    emit logMessage("Re-scanning unknown files with current filter settings...");
+    LOG("Re-scanning unknown files with current filter settings...");
     
     int removedCount = 0;
     QList<QString> filesToRemove;
@@ -611,7 +611,7 @@ int UnknownFilesManager::rescanAndFilterFiles()
     for (int row = 0; row < m_tableWidget->rowCount(); ++row) {
         if (!m_filesData.contains(row)) {
             // Data synchronization issue - log for debugging
-            emit logMessage(QString("Warning: Row %1 exists in table but not in filesData map").arg(row));
+            LOG(QString("Warning: Row %1 exists in table but not in filesData map").arg(row));
             continue;
         }
         
@@ -621,7 +621,7 @@ int UnknownFilesManager::rescanAndFilterFiles()
         // Check if file should be filtered based on current settings
         if (m_hasherCoordinator->shouldFilterFile(filepath)) {
             QString filename = fileInfo.filename();
-            emit logMessage(QString("Marking filtered file for removal: %1").arg(filename));
+            LOG(QString("Marking filtered file for removal: %1").arg(filename));
             filesToRemove.append(filepath);
         }
     }
@@ -642,9 +642,9 @@ int UnknownFilesManager::rescanAndFilterFiles()
     }
     
     if (removedCount > 0) {
-        emit logMessage(QString("Re-scan complete: removed %1 file(s) matching filter patterns").arg(removedCount));
+        LOG(QString("Re-scan complete: removed %1 file(s) matching filter patterns").arg(removedCount));
     } else {
-        emit logMessage("Re-scan complete: no files matched filter patterns");
+        LOG("Re-scan complete: no files matched filter patterns");
     }
     
     return removedCount;
@@ -652,7 +652,7 @@ int UnknownFilesManager::rescanAndFilterFiles()
 
 int UnknownFilesManager::removeMissingFiles()
 {
-    emit logMessage("Scanning unknown files for missing files...");
+    LOG("Scanning unknown files for missing files...");
     
     int removedCount = 0;
     QList<QString> filesToRemove;
@@ -667,7 +667,7 @@ int UnknownFilesManager::removeMissingFiles()
         // Check if file exists on filesystem
         if (!QFile::exists(filepath)) {
             QString filename = fileInfo.filename();
-            emit logMessage(QString("Found missing file: %1").arg(filename));
+            LOG(QString("Found missing file: %1").arg(filename));
             filesToRemove.append(filepath);
         }
     }
@@ -688,9 +688,9 @@ int UnknownFilesManager::removeMissingFiles()
     }
     
     if (removedCount > 0) {
-        emit logMessage(QString("Scan complete: auto-removed %1 missing file(s)").arg(removedCount));
+        LOG(QString("Scan complete: auto-removed %1 missing file(s)").arg(removedCount));
     } else {
-        emit logMessage("Scan complete: all files exist on filesystem");
+        LOG("Scan complete: all files exist on filesystem");
     }
     
     return removedCount;

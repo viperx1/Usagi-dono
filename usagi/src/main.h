@@ -8,8 +8,6 @@ class myAniDBApi : public AniDBApi
 public:
 	myAniDBApi(QString client_, int clientver_);
 	virtual ~myAniDBApi();
-signals:
-	void notifyLogAppend(QString);
 };
 
 #endif // MAIN_H

@@ -595,7 +595,6 @@ Window::Window()
     
     // Connect HasherCoordinator signals
     connect(hasherCoordinator, &HasherCoordinator::hashingFinished, this, &Window::hasherFinished);
-    connect(hasherCoordinator, &HasherCoordinator::logMessage, this, &Window::getNotifyLogAppend);
     connect(hasherCoordinator, &HasherCoordinator::fileLinkedToMylist, this, [this](int lid) {
         LOG(QString("HasherCoordinator: File linked to mylist, updating anime card for lid=%1").arg(lid));
         updateOrAddMylistEntry(lid);
@@ -605,7 +604,6 @@ Window::Window()
     });
     
     // Connect UnknownFilesManager signals
-    connect(unknownFilesManager, &UnknownFilesManager::logMessage, this, &Window::getNotifyLogAppend);
     connect(unknownFilesManager, &UnknownFilesManager::fileNeedsHashing, this, [this](const QFileInfo& fileInfo, Qt::CheckState renameState, const QString& preloadedHash) {
         hashesinsertrow(fileInfo, renameState, preloadedHash, fileInfo.size());
     });
@@ -843,7 +841,6 @@ Window::Window()
 
     // Note: Hasher signals now connected in HasherCoordinator constructor
     connect(this, SIGNAL(notifyStopHasher()), adbapi, SLOT(getNotifyStopHasher()));
-    connect(adbapi, SIGNAL(notifyLogAppend(QString)), this, SLOT(getNotifyLogAppend(QString)));
 	connect(adbapi, SIGNAL(notifyMylistAdd(QString,int)), this, SLOT(getNotifyMylistAdd(QString,int)));
 	
 	// Connect unified Logger to log tab using modern Qt5+ syntax for type safety
@@ -1432,8 +1429,6 @@ Window::Window()
             this, &Window::onTrayShowHideRequested);
     connect(trayIconManager, &TrayIconManager::exitRequested, 
             this, &Window::onTrayExitRequested);
-    connect(trayIconManager, &TrayIconManager::logMessage, 
-            this, &Window::getNotifyLogAppend);
     
     if (traySettingsManager) {
         traySettingsManager->applyAvailability(trayIconManager);

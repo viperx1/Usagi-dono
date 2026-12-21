@@ -1,4 +1,5 @@
 #include "trayiconmanager.h"
+#include "logger.h"
 #include <QAction>
 #include <QApplication>
 #include <QPainter>
@@ -18,7 +19,6 @@ TrayIconManager::TrayIconManager(const QIcon &icon, QObject *parent)
     if (m_systemTrayAvailable) {
         createTrayIcon(icon);
     }
-    // Note: No logging here since signals have no effect in constructor
     // The caller should check isSystemTrayAvailable() if needed
 }
 
@@ -52,7 +52,7 @@ void TrayIconManager::createTrayIcon(const QIcon &icon)
     connect(m_trayIcon, &QSystemTrayIcon::activated, 
             this, &TrayIconManager::onTrayIconActivated);
     
-    emit logMessage("System tray icon created");
+    LOG("System tray icon created");
 }
 
 void TrayIconManager::setMinimizeToTrayEnabled(bool enabled)
@@ -98,12 +98,12 @@ void TrayIconManager::updateVisibility()
     if (m_minimizeToTrayEnabled || m_closeToTrayEnabled || m_startMinimizedEnabled) {
         if (!m_trayIcon->isVisible()) {
             m_trayIcon->show();
-            emit logMessage("System tray icon shown");
+            LOG("System tray icon shown");
         }
     } else {
         if (m_trayIcon->isVisible()) {
             m_trayIcon->hide();
-            emit logMessage("System tray icon hidden");
+            LOG("System tray icon hidden");
         }
     }
 }

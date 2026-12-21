@@ -619,7 +619,7 @@ void HasherCoordinator::onFileHashed(int /*threadId*/, ed2k::ed2kfilestruct file
         .arg(fileData.hexdigest);
     m_hasherOutput->append(ed2kLink);
 
-    emit logMessage(QString("File hashed: %1").arg(fileData.filename));
+    LOG(QString("File hashed: %1").arg(fileData.filename));
 
     // Update the hash column (column 9) in the UI to reflect the newly computed hash
     if (QTableWidgetItem* hashItem = m_hashes->item(i, 9))

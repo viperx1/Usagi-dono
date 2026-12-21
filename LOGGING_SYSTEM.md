@@ -9,8 +9,9 @@ The Usagi-dono application uses a unified logging system implemented in `logger.
 The unified Logger provides:
 
 1. **Console Output**: Messages are output to the console using `qDebug()` for development and debugging
-2. **UI Log Tab**: Messages are displayed in the application's Log tab through Qt signal/slot mechanism
-3. **File/Line Context**: MANDATORY file and line number information for accurate debugging
+2. **Persisted File**: Messages are appended to `usagi.log` under `AppDataLocation` (same pre-existing file used for crash-handler entries)
+3. **UI Log Tab**: Messages are displayed in the application's Log tab through Qt signal/slot mechanism
+4. **File/Line Context**: MANDATORY file and line number information for accurate debugging
 
 **Note**: CrashLog is intentionally kept separate and is only used for emergency crash situations, not for regular logging.
 
@@ -85,10 +86,11 @@ The Logger is implemented as a singleton with the following components:
 
 ### Message Flow
 
-1. Call `Logger::log(msg)` from anywhere in the code
+1. Call `LOG(msg)` (preferred) from anywhere in the code
 2. Logger outputs to console via `qDebug()`
-3. Logger emits `logMessage` signal
-4. Window receives signal and updates the Log tab UI with timestamp
+3. Logger appends the line to `usagi.log`
+4. Logger emits `logMessage` signal
+5. Window receives signal and updates the Log tab UI with timestamp
 
 ### Integration
 

@@ -91,9 +91,6 @@ signals:
     // Signal to notify when hashing is finished
     void hashingFinished();
     
-    // Signal for log messages
-    void logMessage(const QString &message);
-    
     // Signal to notify when a file is linked to mylist (for card updates)
     void fileLinkedToMylist(int lid);
     

@@ -119,12 +119,6 @@ public:
 
 signals:
     /**
-     * @brief Emitted when a log message should be displayed
-     * @param message Log message text
-     */
-    void logMessage(const QString& message);
-    
-    /**
      * @brief Emitted when a file needs to be added to the hashes table
      * @param fileInfo QFileInfo for the file to add
      * @param renameState Rename checkbox state

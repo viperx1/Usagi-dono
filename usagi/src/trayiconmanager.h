@@ -119,12 +119,6 @@ signals:
      */
     void exitRequested();
     
-    /**
-     * @brief Emitted for logging messages
-     * @param message Log message
-     */
-    void logMessage(const QString &message);
-
 private slots:
     /**
      * @brief Handle tray icon activation (double-click, etc.)
