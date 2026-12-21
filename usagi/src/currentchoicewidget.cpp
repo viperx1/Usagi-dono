@@ -63,8 +63,9 @@ void CurrentChoiceWidget::refresh()
     } else if (!m_queue.candidates().isEmpty()) {
         // The queue has work to do, but the next item is procedural or a
         // confident learned-preference pick, so no user choice is required.
-        // Show it as a read-only preview instead of claiming nothing is pending.
-        populateAutoCandidatePreview(m_queue.candidates().first());
+        // Auto-select the first queue item so its details and delete actions
+        // are immediately available instead of showing "No pending choice".
+        showQueueCandidate(m_queue.candidates().first(), 0);
     } else {
         clearAvsB();
     }
@@ -481,37 +482,27 @@ void CurrentChoiceWidget::populateAvsBReadOnly(const DeletionHistoryEntry &entry
     m_backToQueueButton->setVisible(true);
 }
 
-void CurrentChoiceWidget::populateAutoCandidatePreview(const DeletionCandidate &candidate)
+void CurrentChoiceWidget::showQueueCandidate(const DeletionCandidate &candidate, int index)
 {
-    clearCards();
-    m_currentALid = -1;
-    m_currentBLid = -1;
-    m_currentA = candidate;
-    m_currentB = DeletionCandidate();
-    m_currentTarget.clear();
-    m_currentPromptReason.clear();
-    m_readOnlyMode = true;
-
-    QString status = QStringLiteral("No choice needed \u2014 next item is auto-deleted");
-    if (candidate.tier < DeletionTier::LEARNED_PREFERENCE) {
-        status += QString("\nProcedural tier: %1").arg(formatTier(candidate.tier));
-    } else {
-        status += QStringLiteral("\nLearned preference: trained and confident");
+    const auto &candidates = m_queue.candidates();
+    if (candidate.replacementLid > 0) {
+        // Tiers 0-2: pair with the replacement (kept) file
+        DeletionCandidate replacement = queryFileDetails(candidate.replacementLid);
+        if (!replacement.filePath.isEmpty()) {
+            replacement.tier = DeletionTier::PROTECTED;
+            replacement.reason = "Better alternative (kept)";
+            showCandidatePair(candidate, replacement,
+                "A is the selected queue item; B is the better local alternative kept.");
+            return;
+        }
     }
-    if (!candidate.reason.isEmpty()) {
-        status += QString("\n%1").arg(candidate.reason);
+    if (index >= 0 && index + 1 < candidates.size()) {
+        // Tier 3/4 or no replacement: pair with next candidate
+        showCandidatePair(candidate, candidates[index + 1],
+            "A is the selected queue item; B is the next candidate in the deletion queue.");
+        return;
     }
-    m_avsbStatusLabel->setText(status);
-    showCardForSide(candidate.aid, m_sideALayout, m_cardA);
-    m_infoALabel->setText(QString("[Next] %1\n%2")
-                          .arg(candidate.filePath, formatFileDetails(candidate)));
-    m_infoBLabel->setText("");
-    updateGroupPreferenceButtons(candidate, nullptr);
-
-    m_deleteAButton->setVisible(false);
-    m_deleteBButton->setVisible(false);
-    m_skipButton->setVisible(false);
-    m_backToQueueButton->setVisible(false);
+    showCandidateInAvsB(candidate, false);
 }
 
 void CurrentChoiceWidget::clearAvsB()
@@ -1256,25 +1247,7 @@ void CurrentChoiceWidget::onQueueItemClicked(QTreeWidgetItem *item, int /*column
         LOG(QString("[Queue] Found candidate lid=%1 tier=%2 replacementLid=%3")
             .arg(c.lid).arg(c.tier).arg(c.replacementLid));
 
-        if (c.replacementLid > 0) {
-            // Tiers 0-2: pair with the replacement (kept) file
-            DeletionCandidate replacement = queryFileDetails(c.replacementLid);
-            if (!replacement.filePath.isEmpty()) {
-                replacement.tier = DeletionTier::PROTECTED;
-                replacement.reason = "Better alternative (kept)";
-                showCandidatePair(c, replacement,
-                    "A is the selected queue item; B is the better local alternative kept.");
-                break;
-            }
-        }
-        if (i + 1 < candidates.size()) {
-            // Tier 3/4 or no replacement: pair with next candidate
-            showCandidatePair(c, candidates[i + 1],
-                "A is the selected queue item; B is the next candidate in the deletion queue.");
-        } else {
-            // Last item in queue, no pair available
-            showCandidateInAvsB(c, false);
-        }
+        showQueueCandidate(c, i);
         break;
     }
 }

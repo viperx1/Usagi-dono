@@ -90,7 +90,6 @@ private:
     void populateAvsB(const DeletionCandidate &a, const DeletionCandidate &b,
                       const QString &target, const QString &promptReason);
     void populateAvsBReadOnly(const DeletionHistoryEntry &entry);
-    void populateAutoCandidatePreview(const DeletionCandidate &candidate);
     void populateAvsBSingleConfirmation(const DeletionCandidate &candidate,
                                         const QString &promptReason);
     void populateWeights();
@@ -101,6 +100,7 @@ private:
     void showCandidateInAvsB(const DeletionCandidate &c, bool isLocked);
     void showCandidatePair(const DeletionCandidate &a, const DeletionCandidate &b,
                            const QString &promptReason = QString());
+    void showQueueCandidate(const DeletionCandidate &candidate, int index);
     void updateGroupPreferenceButtons(const DeletionCandidate &a,
                                       const DeletionCandidate *b);
     void recordGroupPreferenceFromChoice(bool preferA);
