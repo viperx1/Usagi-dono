@@ -1,5 +1,7 @@
 Always commit and push after making changes.
 
+Editing AGENTS.md without a strict operator order is strictly prohibited.
+
 Procedural choices are tiers 0–3: obvious, unscored deletions for files with no value or superseded by a better version, and they always run before Tier 4. Tier 4 is a cumulative keep-score (lower = deleted sooner) of weighted factors—objective elastic factors whose coefficients are learned from isolated single-factor Delete A/Delete B user-preference choices, with explicit transitive group preferences stored separately—plus procedural factors with fixed coefficients that are computed deterministically and never learned.
 
 ## Runtime file locations
@@ -11,6 +13,7 @@ Procedural choices are tiers 0–3: obvious, unscored deletions for files with n
   - Windows: `C:\Users\<user>\AppData\Roaming\Usagi-dono\usagi.log`
   - WSL/Linux equivalent: `/mnt/c/Users/<user>/AppData/Roaming/Usagi-dono/usagi.log`
 - Runtime `LOG(...)` output is appended to `usagi.log` (same file as crash-handler messages) as well as emitted to the UI Log tab and console. Runtime instrumentation also logs the database path at AniDBApi initialization and `DeletionQueue::rebuild()`. `MainLoopPing` writes its startup line, blocked-event-loop warnings (with stall window and phase attribution), periodic stats every 60 seconds, and quit summary to `usagi.log`.
+- There are only two logging systems: the unified `Logger`/`LOG(...)` path for application logging and the isolated `CrashLog` emergency handler. Do not add per-component `logMessage` signals or other logging paths; route all regular logging through `LOG(...)`.
 
 ## Runtime log access
 
