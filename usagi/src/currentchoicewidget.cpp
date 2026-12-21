@@ -915,7 +915,7 @@ DeletionCandidate CurrentChoiceWidget::queryFileDetails(int lid) const
               "LEFT JOIN anime a ON a.aid = m.aid "
               "LEFT JOIN file f ON f.fid = m.fid "
               "LEFT JOIN `group` g ON g.gid = f.gid "
-              "WHERE m.lid = :lid");
+              "WHERE m.lid = :lid AND m.state != 3");
     q.bindValue(":lid", lid);
     if (q.exec() && q.next()) {
         c.filePath  = q.value(0).toString();
@@ -1221,11 +1221,15 @@ void CurrentChoiceWidget::onQueueItemClicked(QTreeWidgetItem *item, int /*column
         if (c.replacementLid > 0) {
             // Tiers 0-2: pair with the replacement (kept) file
             DeletionCandidate replacement = queryFileDetails(c.replacementLid);
-            replacement.tier = DeletionTier::PROTECTED;
-            replacement.reason = "Better alternative (kept)";
-            showCandidatePair(c, replacement,
-                "A is the selected queue item; B is the better local alternative kept.");
-        } else if (i + 1 < candidates.size()) {
+            if (!replacement.filePath.isEmpty()) {
+                replacement.tier = DeletionTier::PROTECTED;
+                replacement.reason = "Better alternative (kept)";
+                showCandidatePair(c, replacement,
+                    "A is the selected queue item; B is the better local alternative kept.");
+                break;
+            }
+        }
+        if (i + 1 < candidates.size()) {
             // Tier 3/4 or no replacement: pair with next candidate
             showCandidatePair(c, candidates[i + 1],
                 "A is the selected queue item; B is the next candidate in the deletion queue.");

@@ -42,6 +42,7 @@ private slots:
     void testPreferredGroupNotDeletedByLowerGroupAlternative();
     void testPreferredGroupNotDeletedByLowerGroupLanguage();
     void testEpisodeWatchStatusIsSharedAcrossDuplicateFiles();
+    void testDeletedMylistStateIsNotTreatedAsLocalAlternative();
 
 private:
     void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
@@ -620,6 +621,32 @@ void TestHybridDeletionFactors::testEpisodeWatchStatusIsSharedAcrossDuplicateFil
     const DeletionCandidate b = classifier.classify(2);
     QCOMPARE(a.tier, static_cast<int>(DeletionTier::LEARNED_PREFERENCE));
     QCOMPARE(b.tier, static_cast<int>(DeletionTier::LEARNED_PREFERENCE));
+}
+
+void TestHybridDeletionFactors::testDeletedMylistStateIsNotTreatedAsLocalAlternative()
+{
+    insertAnime(74, 12);
+    insertFile(1, 74, 741, 991, 200LL * 1024 * 1024, "/test/live-ep.mkv", 1);
+    insertFile(2, 74, 741, 992, 200LL * 1024 * 1024, "/test/deleted-ep.mkv", 1);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'low' WHERE fid = 991"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid = 992"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid = 1"));
+    // Mark the better-quality duplicate as deleted in mylist.
+    QVERIFY(q.exec("UPDATE mylist SET state = 3 WHERE lid = 2"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate live = classifier.classify(1);
+    QVERIFY(live.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QVERIFY(live.replacementLid != 2);
+
+    const DeletionCandidate deleted = classifier.classify(2);
+    QCOMPARE(deleted.tier, static_cast<int>(DeletionTier::PROTECTED));
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

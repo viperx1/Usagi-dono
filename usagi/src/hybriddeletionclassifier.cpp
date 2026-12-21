@@ -74,7 +74,7 @@ void HybridDeletionClassifier::refreshCaches() const
                 "JOIN local_files lf ON lf.id = m.local_file "
                 "LEFT JOIN file f ON f.fid = m.fid "
                 "LEFT JOIN `group` g ON g.gid = f.gid "
-                "WHERE lf.path IS NOT NULL")) {
+                "WHERE lf.path IS NOT NULL AND m.state != 3")) {
         return;
     }
     while (q.next()) {
@@ -185,7 +185,7 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
               "m.deletion_locked, a.hidden, m.viewed, "
               "f.fid, f.state, f.quality, f.lang_dub, f.lang_sub, "
               "f.gid, g.name, f.size, e.epno, "
-              "f.bitrate_video, f.resolution, f.codec_video, f.length "
+              "f.bitrate_video, f.resolution, f.codec_video, f.length, m.state "
               "FROM mylist m "
               "LEFT JOIN local_files lf ON lf.id = m.local_file "
               "LEFT JOIN anime a ON a.aid = m.aid "
@@ -221,6 +221,7 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     const QString resolution = q.value(17).toString();
     const QString codec      = q.value(18).toString();
     const qint64 lengthSecs  = q.value(19).toLongLong();
+    const int mylistState    = q.value(20).toInt();
 
     // Watched status comes from the episode, never from an individual file's
     // mylist.viewed flag (duplicate releases can have divergent flags).
@@ -251,6 +252,11 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     };
 
     // ── Absolute protections ──
+    if (mylistState == 3) {
+        c.tier   = DeletionTier::PROTECTED;
+        c.reason = "Marked as deleted";
+        return c;
+    }
     if (deletionLocked > 0) {
         c.tier   = DeletionTier::PROTECTED;
         c.locked = true;
