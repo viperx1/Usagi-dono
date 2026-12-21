@@ -2983,11 +2983,6 @@ void Window::getNotifyPasswordChagned(QString password)
 	adbapi->setPassword(password);
 }
 
-void Window::shot()
-{
-	getNotifyLogAppend("shot");
-}
-
 void Window::closeEvent(QCloseEvent *event)
 {
     // First check if we should close to tray

@@ -471,7 +471,6 @@ public slots:
     void getNotifyLoginChagned(QString);
     void getNotifyPasswordChagned(QString);
     void hasherFinished();
-    void shot();
     void saveSettings();
 	void apitesterProcess();
 
