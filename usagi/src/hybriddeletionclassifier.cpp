@@ -8,6 +8,7 @@
 #include <QSqlError>
 #include <QRegularExpression>
 #include <QDateTime>
+#include <QSet>
 #include <cmath>
 
 HybridDeletionClassifier::HybridDeletionClassifier(
@@ -55,17 +56,23 @@ void HybridDeletionClassifier::refreshCaches() const
     m_watchedAtByEid.clear();
     m_viewDateByEid.clear();
     m_lastWatchedByAid.clear();
+    m_groupPreferenceEdges.clear();
     m_bulkCacheValid = true;
 
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isValid() || !db.isOpen()) {
         return;
     }
+    m_groupPreferences.ensureTablesExist();
+    m_groupPreferenceEdges = m_groupPreferences.allPreferences();
+
     QSqlQuery q(db);
-    if (!q.exec("SELECT m.lid, m.eid, lf.path, f.state, f.quality, f.lang_dub, f.lang_sub "
+    if (!q.exec("SELECT m.lid, m.eid, lf.path, f.state, f.quality, f.lang_dub, f.lang_sub, "
+                "f.gid, g.name "
                 "FROM mylist m "
                 "JOIN local_files lf ON lf.id = m.local_file "
                 "LEFT JOIN file f ON f.fid = m.fid "
+                "LEFT JOIN `group` g ON g.gid = f.gid "
                 "WHERE lf.path IS NOT NULL")) {
         return;
     }
@@ -77,6 +84,8 @@ void HybridDeletionClassifier::refreshCaches() const
         alt.quality   = q.value(4).toString();
         alt.audioLang = q.value(5).toString();
         alt.subLang   = q.value(6).toString();
+        alt.gid       = q.value(7).toInt();
+        alt.groupName = q.value(8).toString();
         m_episodeAlternatives[q.value(1).toInt()].append(alt);
     }
 
@@ -237,9 +246,22 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
         return c;
     }
 
+    // ── Group-preference duplicate ──
+    // For duplicate local files of the same episode, an explicit group
+    // preference decides directly: the lower-ranked group's file is deleted
+    // procedurally (Tier 2) instead of competing in the learned ranking.
+    if (gid > 0) {
+        DeletionCandidate dup = classifyGroupPreferenceDuplicate(lid, c.eid, gid, groupName);
+        if (dup.tier == DeletionTier::LOW_QUALITY_DUPLICATE) {
+            LOG(QString("[T2] group preference duplicate lid=%1 gid=%2 replacedBy lid=%3")
+                .arg(lid).arg(gid).arg(dup.replacementLid));
+            return attachMeta(dup);
+        }
+    }
+
     // ── Tier 1: superseded revision ──
     if (hasFile) {
-        DeletionCandidate t0 = classifyTier0(lid, c.eid, state);
+        DeletionCandidate t0 = classifyTier0(lid, c.eid, state, gid);
         if (t0.tier == DeletionTier::SUPERSEDED_REVISION) {
             return attachMeta(t0);
         }
@@ -247,14 +269,14 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
 
     // ── Tier 2: low-quality duplicate ──
     if (hasFile) {
-        DeletionCandidate t1 = classifyTier1(lid, c.eid, viewed, quality);
+        DeletionCandidate t1 = classifyTier1(lid, c.eid, viewed, quality, gid);
         if (t1.tier == DeletionTier::LOW_QUALITY_DUPLICATE) {
             return attachMeta(t1);
         }
     }
 
     // ── Tier 3: language mismatch ──
-    DeletionCandidate t2 = classifyTier2(lid, c.eid, audioLang, subLang);
+    DeletionCandidate t2 = classifyTier2(lid, c.eid, audioLang, subLang, gid);
     if (t2.tier == DeletionTier::LANGUAGE_MISMATCH) {
         return attachMeta(t2);
     }
@@ -431,11 +453,69 @@ QMap<QString, double> HybridDeletionClassifier::normalizeFactors(int lid) const
     return buildFactors(0.0, 0, 0);
 }
 
+bool HybridDeletionClassifier::isHigherPreferredGroup(int higherGid, int lowerGid) const
+{
+    if (higherGid <= 0 || lowerGid <= 0 || higherGid == lowerGid) {
+        return false;
+    }
+    QHash<int, QList<int>> adjacency;
+    for (const auto &edge : m_groupPreferenceEdges) {
+        adjacency[edge.first].append(edge.second);
+    }
+    QSet<int> visited;
+    visited.insert(higherGid);
+    QList<int> queue;
+    queue.append(higherGid);
+    while (!queue.isEmpty()) {
+        const int node = queue.takeFirst();
+        for (int next : adjacency.value(node)) {
+            if (next == lowerGid) return true;
+            if (!visited.contains(next)) {
+                visited.insert(next);
+                queue.append(next);
+            }
+        }
+    }
+    return false;
+}
+
+bool HybridDeletionClassifier::isPreferredOverAlternative(int ownGid, int altGid) const
+{
+    return ownGid > 0 && altGid > 0 && ownGid != altGid
+        && isHigherPreferredGroup(ownGid, altGid);
+}
+
+DeletionCandidate HybridDeletionClassifier::classifyGroupPreferenceDuplicate(
+        int lid, int eid, int gid, const QString &groupName) const
+{
+    DeletionCandidate c;
+    c.lid = lid;
+    if (gid <= 0) return c;
+
+    const auto alternatives = m_episodeAlternatives.value(eid);
+    for (const EpisodeAlternative &alt : alternatives) {
+        if (alt.lid == lid) continue;
+        if (!isHigherPreferredGroup(alt.gid, gid)) continue;
+        const QString ownName = !groupName.trimmed().isEmpty()
+            ? groupName.trimmed() : QStringLiteral("Group %1").arg(gid);
+        const QString altName = !alt.groupName.trimmed().isEmpty()
+            ? alt.groupName.trimmed() : QStringLiteral("Group %1").arg(alt.gid);
+        c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
+        c.replacementLid  = alt.lid;
+        c.replacementPath = alt.path;
+        c.reason = QString("Lower group preference duplicate (%1 preferred over %2)")
+            .arg(altName, ownName);
+        c.learnedScore = 0.0;
+        return c;
+    }
+    return c;
+}
+
 // ---------------------------------------------------------------------------
 // Tier 1: superseded revision
 // ---------------------------------------------------------------------------
 
-DeletionCandidate HybridDeletionClassifier::classifyTier0(int lid, int eid, int state) const
+DeletionCandidate HybridDeletionClassifier::classifyTier0(int lid, int eid, int state, int gid) const
 {
     DeletionCandidate c;
     c.lid = lid;
@@ -444,6 +524,11 @@ DeletionCandidate HybridDeletionClassifier::classifyTier0(int lid, int eid, int 
     const auto alternatives = m_episodeAlternatives.value(eid);
     for (const EpisodeAlternative &alt : alternatives) {
         if (alt.lid == lid) {
+            continue;
+        }
+        // A file from a group the user prefers is not superseded by a
+        // lower-preferred group's revision.
+        if (isPreferredOverAlternative(gid, alt.gid)) {
             continue;
         }
         if (fileVersionFromState(alt.state) > version) {
@@ -463,7 +548,7 @@ DeletionCandidate HybridDeletionClassifier::classifyTier0(int lid, int eid, int 
 // ---------------------------------------------------------------------------
 
 DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int viewed,
-                                                          const QString &quality) const
+                                                          const QString &quality, int gid) const
 {
     DeletionCandidate c;
     c.lid = lid;
@@ -474,6 +559,9 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
     const auto alternatives = m_episodeAlternatives.value(eid);
     for (const EpisodeAlternative &alt : alternatives) {
         if (alt.lid == lid) {
+            continue;
+        }
+        if (isPreferredOverAlternative(gid, alt.gid)) {
             continue;
         }
         if (alt.quality > quality) {
@@ -494,7 +582,8 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
 
 DeletionCandidate HybridDeletionClassifier::classifyTier2(int lid, int eid,
                                                           const QString &audioLang,
-                                                          const QString &subLang) const
+                                                          const QString &subLang,
+                                                          int gid) const
 {
     DeletionCandidate c;
     c.lid = lid;
@@ -512,6 +601,9 @@ DeletionCandidate HybridDeletionClassifier::classifyTier2(int lid, int eid,
     const auto alternatives = m_episodeAlternatives.value(eid);
     for (const EpisodeAlternative &alt : alternatives) {
         if (alt.lid == lid) {
+            continue;
+        }
+        if (isPreferredOverAlternative(gid, alt.gid)) {
             continue;
         }
         const QString &altAudioLang = alt.audioLang;

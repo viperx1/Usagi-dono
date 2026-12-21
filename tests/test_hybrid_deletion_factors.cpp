@@ -8,6 +8,7 @@
 #include "../usagi/src/factorweightlearner.h"
 #include "../usagi/src/hybriddeletionclassifier.h"
 #include "../usagi/src/watchsessionmanager.h"
+#include "../usagi/src/grouppreferencemanager.h"
 
 /**
  * Tests for Tier 4 factor values computed by HybridDeletionClassifier.
@@ -37,6 +38,9 @@ private slots:
     void testWatchDistanceNoPenaltyAboveAverageNotSaturated();
     void testWatchDistanceChainOffsets();
     void testWatchDistanceNoSessionNoPenalty();
+    void testGroupPreferenceDuplicateDeletesLowerGroupFile();
+    void testPreferredGroupNotDeletedByLowerGroupAlternative();
+    void testPreferredGroupNotDeletedByLowerGroupLanguage();
 
 private:
     void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
@@ -111,6 +115,8 @@ void TestHybridDeletionFactors::cleanup()
     q.exec("DELETE FROM watched_episodes");
     q.exec("DELETE FROM watch_sessions");
     q.exec("DELETE FROM session_watched_episodes");
+    q.exec("DELETE FROM `group`");
+    q.exec("DELETE FROM group_preferences");
 }
 
 void TestHybridDeletionFactors::insertAnime(int aid, int eptotal, int prequel, int sequel)
@@ -485,6 +491,110 @@ void TestHybridDeletionFactors::testWatchDistanceNoSessionNoPenalty()
     const DeletionCandidate d10 = classifier.classify(2);
     QVERIFY(qAbs(d1.learnedScore - d10.learnedScore) < 0.001);
     QVERIFY(!d1.reason.contains("watch distance"));
+}
+
+void TestHybridDeletionFactors::testGroupPreferenceDuplicateDeletesLowerGroupFile()
+{
+    insertAnime(70, 12);
+    insertFile(1, 70, 701, 951, 200LL * 1024 * 1024, "/test/pref-ep.mkv", 1);
+    insertFile(2, 70, 701, 952, 200LL * 1024 * 1024, "/test/lower-ep.mkv", 1);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (10, 'Preferred')"));
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (20, 'Lower')"));
+    QVERIFY(q.exec("UPDATE file SET gid = 10, quality = 'very high' WHERE fid = 951"));
+    QVERIFY(q.exec("UPDATE file SET gid = 20, quality = 'very high' WHERE fid = 952"));
+    // Lower-preference duplicate is unviewed (normally protected).
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid = 2"));
+
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+    QVERIFY(prefs.recordPreference(10, 20));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate lower = classifier.classify(2);
+    QCOMPARE(lower.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(lower.replacementLid, 1);
+    QVERIFY(lower.reason.contains("Preferred"));
+    QVERIFY(lower.reason.contains("Lower"));
+
+    const DeletionCandidate preferred = classifier.classify(1);
+    QVERIFY(preferred.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(preferred.tier, static_cast<int>(DeletionTier::LEARNED_PREFERENCE));
+    prefs.clearPreferences();
+}
+
+void TestHybridDeletionFactors::testPreferredGroupNotDeletedByLowerGroupAlternative()
+{
+    insertAnime(71, 12);
+    insertFile(1, 71, 711, 961, 200LL * 1024 * 1024, "/test/pref-lowquality.mkv", 1);
+    insertFile(2, 71, 711, 962, 200LL * 1024 * 1024, "/test/lower-hiquality.mkv", 1);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (10, 'Preferred')"));
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (20, 'Lower')"));
+    QVERIFY(q.exec("UPDATE file SET gid = 10, quality = 'low' WHERE fid = 961"));
+    QVERIFY(q.exec("UPDATE file SET gid = 20, quality = 'very high' WHERE fid = 962"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+    QVERIFY(prefs.recordPreference(10, 20));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate preferred = classifier.classify(1);
+    QVERIFY(preferred.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+
+    const DeletionCandidate lower = classifier.classify(2);
+    QCOMPARE(lower.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(lower.replacementLid, 1);
+    prefs.clearPreferences();
+}
+
+void TestHybridDeletionFactors::testPreferredGroupNotDeletedByLowerGroupLanguage()
+{
+    insertAnime(72, 12);
+    insertFile(1, 72, 721, 971, 200LL * 1024 * 1024, "/test/pref-lang.mkv", 1);
+    insertFile(2, 72, 721, 972, 200LL * 1024 * 1024, "/test/lower-lang.mkv", 1);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (10, 'Preferred')"));
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (20, 'Lower')"));
+    QVERIFY(q.exec("INSERT INTO settings (name, value) VALUES ('preferredAudioLanguages', 'japanese')"));
+    QVERIFY(q.exec("INSERT INTO settings (name, value) VALUES ('preferredSubtitleLanguages', 'english')"));
+    QVERIFY(q.exec("UPDATE file SET gid = 10, quality = 'very high', lang_dub = 'german', lang_sub = 'english' WHERE fid = 971"));
+    QVERIFY(q.exec("UPDATE file SET gid = 20, quality = 'very high', lang_dub = 'japanese', lang_sub = 'english' WHERE fid = 972"));
+
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+    QVERIFY(prefs.recordPreference(10, 20));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate preferred = classifier.classify(1);
+    QVERIFY(preferred.tier != static_cast<int>(DeletionTier::LANGUAGE_MISMATCH));
+    QVERIFY(preferred.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+
+    const DeletionCandidate lower = classifier.classify(2);
+    QCOMPARE(lower.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(lower.replacementLid, 1);
+
+    QVERIFY(q.exec("DELETE FROM settings WHERE name IN ('preferredAudioLanguages', 'preferredSubtitleLanguages')"));
+    prefs.clearPreferences();
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

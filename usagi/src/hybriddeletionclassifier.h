@@ -6,6 +6,7 @@
 #include <QList>
 #include <QPair>
 #include "deletioncandidate.h"
+#include "grouppreferencemanager.h"
 
 class DeletionLockManager;
 class FactorWeightLearner;
@@ -52,11 +53,18 @@ private:
         QString quality;
         QString audioLang;
         QString subLang;
+        int gid = 0;
+        QString groupName;
     };
 
-    DeletionCandidate classifyTier0(int lid, int eid, int state) const;
-    DeletionCandidate classifyTier1(int lid, int eid, int viewed, const QString &quality) const;
-    DeletionCandidate classifyTier2(int lid, int eid, const QString &audioLang, const QString &subLang) const;
+    DeletionCandidate classifyTier0(int lid, int eid, int state, int gid) const;
+    DeletionCandidate classifyTier1(int lid, int eid, int viewed, const QString &quality, int gid) const;
+    DeletionCandidate classifyTier2(int lid, int eid, const QString &audioLang, const QString &subLang,
+                                    int gid) const;
+    DeletionCandidate classifyGroupPreferenceDuplicate(int lid, int eid, int gid,
+                                                       const QString &groupName) const;
+    bool isHigherPreferredGroup(int higherGid, int lowerGid) const;
+    bool isPreferredOverAlternative(int ownGid, int altGid) const;
     struct WatchDistanceInfo {
         bool known = false;
         int distance = 0;
@@ -89,6 +97,9 @@ private:
     mutable QHash<int, qint64> m_watchedAtByEid;        // eid -> watched_episodes.watched_at
     mutable QHash<int, qint64> m_viewDateByEid;         // eid -> max mylist.viewdate
     mutable QHash<int, qint64> m_lastWatchedByAid;      // aid -> latest timestamp (fallback)
+
+    mutable GroupPreferenceManager m_groupPreferences;
+    mutable QList<QPair<int, int>> m_groupPreferenceEdges; // higher_gid -> lower_gid
 };
 
 #endif // HYBRIDDELETIONCLASSIFIER_H
