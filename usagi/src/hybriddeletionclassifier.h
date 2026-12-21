@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QHash>
+#include <QSet>
 #include <QList>
 #include <QPair>
 #include "deletioncandidate.h"
@@ -97,6 +98,7 @@ private:
     mutable QHash<int, qint64> m_watchedAtByEid;        // eid -> watched_episodes.watched_at
     mutable QHash<int, qint64> m_viewDateByEid;         // eid -> max mylist.viewdate
     mutable QHash<int, qint64> m_lastWatchedByAid;      // aid -> latest timestamp (fallback)
+    mutable QSet<int> m_episodeWatched;                 // eid -> watched at episode level
 
     mutable GroupPreferenceManager m_groupPreferences;
     mutable QList<QPair<int, int>> m_groupPreferenceEdges; // higher_gid -> lower_gid

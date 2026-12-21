@@ -41,6 +41,7 @@ private slots:
     void testGroupPreferenceDuplicateDeletesLowerGroupFile();
     void testPreferredGroupNotDeletedByLowerGroupAlternative();
     void testPreferredGroupNotDeletedByLowerGroupLanguage();
+    void testEpisodeWatchStatusIsSharedAcrossDuplicateFiles();
 
 private:
     void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
@@ -595,6 +596,30 @@ void TestHybridDeletionFactors::testPreferredGroupNotDeletedByLowerGroupLanguage
 
     QVERIFY(q.exec("DELETE FROM settings WHERE name IN ('preferredAudioLanguages', 'preferredSubtitleLanguages')"));
     prefs.clearPreferences();
+}
+
+void TestHybridDeletionFactors::testEpisodeWatchStatusIsSharedAcrossDuplicateFiles()
+{
+    insertAnime(73, 12);
+    insertFile(1, 73, 731, 981, 200LL * 1024 * 1024, "/test/ep-watched-a.mkv", 1);
+    insertFile(2, 73, 731, 982, 200LL * 1024 * 1024, "/test/ep-watched-b.mkv", 1);
+
+    QSqlQuery q(QSqlDatabase::database());
+    // Per-file viewed flags diverge, but the episode is watched.
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 1, viewdate = 0 WHERE lid = 1"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0, viewdate = 0 WHERE lid = 2"));
+    QVERIFY(q.exec("INSERT OR REPLACE INTO watched_episodes (eid, watched_at) "
+                   "VALUES (731, 1700000000)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate a = classifier.classify(1);
+    const DeletionCandidate b = classifier.classify(2);
+    QCOMPARE(a.tier, static_cast<int>(DeletionTier::LEARNED_PREFERENCE));
+    QCOMPARE(b.tier, static_cast<int>(DeletionTier::LEARNED_PREFERENCE));
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

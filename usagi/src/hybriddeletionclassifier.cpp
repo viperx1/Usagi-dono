@@ -56,6 +56,7 @@ void HybridDeletionClassifier::refreshCaches() const
     m_watchedAtByEid.clear();
     m_viewDateByEid.clear();
     m_lastWatchedByAid.clear();
+    m_episodeWatched.clear();
     m_groupPreferenceEdges.clear();
     m_bulkCacheValid = true;
 
@@ -101,6 +102,24 @@ void HybridDeletionClassifier::refreshCaches() const
             if (eid > 0 && timestamp > 0) {
                 m_watchedAtByEid.insert(eid, timestamp);
             }
+        }
+    }
+    if (watchedQ.exec("SELECT eid FROM watched_episodes WHERE eid > 0")) {
+        while (watchedQ.next()) {
+            const int eid = watchedQ.value(0).toInt();
+            if (eid > 0) m_episodeWatched.insert(eid);
+        }
+    }
+
+    // Watch status is an episode property: any file of the episode marked
+    // viewed (or with a viewdate) marks the whole episode watched, so
+    // duplicate releases of the same episode are treated consistently.
+    QSqlQuery viewedQ(db);
+    if (viewedQ.exec("SELECT DISTINCT eid FROM mylist "
+                     "WHERE eid > 0 AND (viewed > 0 OR COALESCE(viewdate, 0) > 0)")) {
+        while (viewedQ.next()) {
+            const int eid = viewedQ.value(0).toInt();
+            if (eid > 0) m_episodeWatched.insert(eid);
         }
     }
 
@@ -188,7 +207,7 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     c.animeName = q.value(3).toString();
     const int deletionLocked = q.value(4).toInt();
     const int hidden         = q.value(5).toInt();
-    const int viewed         = q.value(6).toInt();
+    const int fileViewed     = q.value(6).toInt();
     const bool hasFile       = !q.value(7).isNull();
     const int state          = q.value(8).toInt();
     const QString quality    = q.value(9).toString();
@@ -202,6 +221,12 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     const QString resolution = q.value(17).toString();
     const QString codec      = q.value(18).toString();
     const qint64 lengthSecs  = q.value(19).toLongLong();
+
+    // Watched status comes from the episode, never from an individual file's
+    // mylist.viewed flag (duplicate releases can have divergent flags).
+    const bool viewed = c.eid > 0
+        ? m_episodeWatched.contains(c.eid)
+        : (fileViewed > 0);
 
     c.gid        = gid;
     c.groupName  = groupName;
