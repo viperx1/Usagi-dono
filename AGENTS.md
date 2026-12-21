@@ -7,12 +7,12 @@ Procedural choices are tiers 0–3: obvious, unscored deletions for files with n
 - Database (`QStandardPaths::AppLocalDataLocation`):
   - Windows: `C:\Users\<user>\AppData\Local\Usagi-dono\usagi.sqlite`
   - WSL/Linux equivalent: `/mnt/c/Users/<user>/AppData/Local/Usagi-dono/usagi.sqlite`
-- Crash log (`QStandardPaths::AppDataLocation`):
+- Runtime and crash log (`QStandardPaths::AppDataLocation`):
   - Windows: `C:\Users\<user>\AppData\Roaming\Usagi-dono\usagi.log`
   - WSL/Linux equivalent: `/mnt/c/Users/<user>/AppData/Roaming/Usagi-dono/usagi.log`
-- Runtime `LOG(...)` output is emitted to the UI Log tab and console; `usagi.log` only receives crash-handler messages. Runtime instrumentation now also logs the database path at AniDBApi initialization and `DeletionQueue::rebuild()`.
+- Runtime `LOG(...)` output is appended to `usagi.log` (same file as crash-handler messages) as well as emitted to the UI Log tab and console. Runtime instrumentation also logs the database path at AniDBApi initialization and `DeletionQueue::rebuild()`. `MainLoopPing` writes its startup line, blocked-event-loop warnings (with stall window and phase attribution), periodic stats every 60 seconds, and quit summary to `usagi.log`.
 
 ## Runtime log access
 
-Use the exact paths above directly. Do **not** run `find` or glob searches across `AppData` or the filesystem to locate the database or logs. Runtime `LOG(...)` output is not persisted to disk — read the UI Log tab or the running process's console (for example, attach to its Windows console buffer); `usagi.log` contains only crash-handler output.
+Use the exact paths above directly. Do **not** run `find` or glob searches across `AppData` or the filesystem to locate the database or logs. Do **not** read logs from the UI or rely on console output; read the pre-existing `usagi.log` file directly. If a runtime event is missing from `usagi.log`, improve the `LOG(...)` instrumentation rather than inspecting the UI.
 

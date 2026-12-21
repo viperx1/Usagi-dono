@@ -1024,6 +1024,7 @@ void MyListCardManager::updateMultipleCards(const QSet<int> &aids)
 
 void MyListCardManager::updateOrAddMylistEntry(int lid)
 {
+    const MainThreadPhaseGuard phaseGuard(QStringLiteral("MyListCardManager::updateOrAddMylistEntry"));
     // Query the database for this mylist entry
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isOpen()) {
@@ -1294,6 +1295,7 @@ void MyListCardManager::onPosterDownloadFinished(QNetworkReply *reply)
 
 void MyListCardManager::processBatchedUpdates()
 {
+    const MainThreadPhaseGuard phaseGuard(QStringLiteral("MyListCardManager::processBatchedUpdates"));
     QSet<int> toUpdate;
     
     {
@@ -1623,6 +1625,8 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
 
 void MyListCardManager::updateCardFromDatabase(int aid)
 {
+    const MainThreadPhaseGuard phaseGuard(
+        QStringLiteral("MyListCardManager::updateCardFromDatabase(%1)").arg(aid));
     QMutexLocker locker(&m_mutex);
     AnimeCard *card = m_cards.value(aid, nullptr);
     locker.unlock();

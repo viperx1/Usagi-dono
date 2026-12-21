@@ -88,6 +88,7 @@ private:
     QTimer m_timer;
     QElapsedTimer m_clock;
     qint64 m_expected;
+    qint64 m_nextStatsLogMs = 0;
 
     // Statistics
     std::atomic<qint64> m_totalPings{0};
@@ -101,6 +102,7 @@ private:
     static constexpr qint64 IntervalMs = 500;
     static constexpr qint64 NoiseFloorMs = 50;
     static constexpr qint64 WarnThreshold = 500;
+    static constexpr qint64 StatsLogIntervalMs = 60000;
 };
 
 #endif // MAINLOOPPING_H

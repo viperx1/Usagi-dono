@@ -1,6 +1,8 @@
 #include <QTest>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QDateTime>
+#include <QFile>
 #include "../usagi/src/logger.h"
 
 class TestLogger : public QObject
@@ -89,6 +91,24 @@ private slots:
         
         // Verify all signals were emitted
         QCOMPARE(spy.count(), 3);
+    }
+
+    void testLoggerPersistsToFile()
+    {
+        const QString logPath = Logger::getLogFilePath();
+        QVERIFY(!logPath.isEmpty());
+        QVERIFY(logPath.endsWith("/usagi.log"));
+
+        const QString marker = QStringLiteral("logger-persist-test-%1")
+                                   .arg(QDateTime::currentMSecsSinceEpoch());
+        LOG(marker);
+
+        QFile logFile(logPath);
+        QVERIFY2(logFile.open(QIODevice::ReadOnly),
+                 qPrintable("Failed to open log file: " + logPath));
+        const QString contents = QString::fromUtf8(logFile.readAll());
+        QVERIFY(contents.contains(marker));
+        QVERIFY(contents.contains("test_logger.cpp"));
     }
 };
 

@@ -41,6 +41,11 @@ public:
      * Get the singleton instance of the Logger
      */
     static Logger* instance();
+
+    /**
+     * Path of the persisted runtime log file (usagi.log under AppDataLocation).
+     */
+    static QString getLogFilePath();
     
 signals:
     /**

@@ -1,8 +1,14 @@
 #include "logger.h"
 #include <QDebug>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QStandardPaths>
+#include <QStringConverter>
+#include <QTextStream>
 
 // Static instance pointer and mutex for thread safety
 // Note: The instance is intentionally never deleted as it should live for the
@@ -10,9 +16,42 @@
 static Logger* s_instance = nullptr;
 // Using Q_GLOBAL_STATIC ensures proper construction and destruction order
 Q_GLOBAL_STATIC(QMutex, s_instanceMutex)
+Q_GLOBAL_STATIC(QMutex, s_logFileMutex)
 
 Logger::Logger() : QObject(nullptr)
 {
+}
+
+QString Logger::getLogFilePath()
+{
+    const QString logDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (logDir.isEmpty()) {
+        return QString();
+    }
+    return logDir + "/usagi.log";
+}
+
+static void appendRuntimeLogLine(const QString &fullMessage)
+{
+    const QString logPath = Logger::getLogFilePath();
+    if (logPath.isEmpty()) {
+        return;
+    }
+    const QString logDir = QFileInfo(logPath).absolutePath();
+    QMutexLocker locker(s_logFileMutex());
+    if (!QDir(logDir).exists()) {
+        QDir().mkpath(logDir);
+    }
+    QFile logFile(logPath);
+    if (!logFile.open(QIODevice::Append)) {
+        return;
+    }
+    QTextStream stream(&logFile);
+    stream.setEncoding(QStringConverter::Utf8);
+    stream.setGenerateByteOrderMark(false);
+    stream << QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss.zzz")
+           << " - " << fullMessage << "\n";
+    logFile.close();
 }
 
 Logger* Logger::instance()
@@ -67,7 +106,10 @@ void Logger::log(const QString &msg, const QString &file, int line)
     
     // 1. Output to console (for development and debugging)
     qDebug().noquote() << fullMessage;
-    
-    // 2. Emit signal for UI log tab
+
+    // 2. Persist to the pre-existing runtime/crash log file on disk
+    appendRuntimeLogLine(fullMessage);
+
+    // 3. Emit signal for UI log tab
     emit instance()->logMessage(fullMessage);
 }

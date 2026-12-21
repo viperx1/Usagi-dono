@@ -4,6 +4,7 @@
 #include <QThread>
 #include <QDateTime>
 #include <QTimeZone>
+#include <QJsonDocument>
 
 std::atomic<MainLoopPing *> MainLoopPing::s_instance{nullptr};
 
@@ -187,6 +188,12 @@ MainLoopPing::MainLoopPing(QObject* parent)
 {
     m_clock.start();
     m_expected = m_clock.elapsed() + IntervalMs;
+    m_nextStatsLogMs = m_clock.elapsed() + StatsLogIntervalMs;
+
+    LOG(QStringLiteral("MainLoopPing started: intervalMs=%1 warnThresholdMs=%2 statsIntervalMs=%3")
+            .arg(IntervalMs)
+            .arg(WarnThreshold)
+            .arg(StatsLogIntervalMs));
 
     m_timer.setInterval(IntervalMs);
     m_timer.setTimerType(Qt::PreciseTimer);
@@ -268,6 +275,13 @@ void MainLoopPing::onTimeout()
     } else {
         // Normal case: increment expected time by interval
         m_expected += IntervalMs;
+    }
+
+    if (now >= m_nextStatsLogMs) {
+        LOG(QStringLiteral("MainLoopPing stats: %1")
+                .arg(QString::fromUtf8(QJsonDocument(toJson())
+                                           .toJson(QJsonDocument::Compact))));
+        m_nextStatsLogMs = now + StatsLogIntervalMs;
     }
 }
 
