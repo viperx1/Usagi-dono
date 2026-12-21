@@ -43,6 +43,8 @@ private slots:
     void testPreferredGroupNotDeletedByLowerGroupLanguage();
     void testEpisodeWatchStatusIsSharedAcrossDuplicateFiles();
     void testDeletedMylistStateIsNotTreatedAsLocalAlternative();
+    void testAnimeLockProtectsLastRemainingFileWithStaleCache();
+    void testEpisodeLockProtectsFileWithStaleCache();
 
 private:
     void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
@@ -119,6 +121,7 @@ void TestHybridDeletionFactors::cleanup()
     q.exec("DELETE FROM session_watched_episodes");
     q.exec("DELETE FROM `group`");
     q.exec("DELETE FROM group_preferences");
+    q.exec("DELETE FROM deletion_locks");
 }
 
 void TestHybridDeletionFactors::insertAnime(int aid, int eptotal, int prequel, int sequel)
@@ -647,6 +650,53 @@ void TestHybridDeletionFactors::testDeletedMylistStateIsNotTreatedAsLocalAlterna
 
     const DeletionCandidate deleted = classifier.classify(2);
     QCOMPARE(deleted.tier, static_cast<int>(DeletionTier::PROTECTED));
+}
+
+void TestHybridDeletionFactors::testAnimeLockProtectsLastRemainingFileWithStaleCache()
+{
+    insertAnime(75, 12);
+    insertFile(1, 75, 751, 1001, 200LL * 1024 * 1024, "/test/ep22-old.mkv", 22);
+    insertFile(2, 75, 751, 1002, 200LL * 1024 * 1024, "/test/ep22-only.mkv", 22);
+
+    QSqlQuery q(QSqlDatabase::database());
+    // Old file is already deleted; only lid 2 remains for the episode.
+    QVERIFY(q.exec("UPDATE mylist SET state = 3, local_file = NULL WHERE lid = 1"));
+    // Anime lock exists in deletion_locks, but the newly added row's
+    // denormalized deletion_locked cache was never updated.
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (75, NULL, 1)"));
+    QVERIFY(q.exec("UPDATE mylist SET deletion_locked = 0 WHERE lid = 2"));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate candidate = classifier.classify(2);
+    QCOMPARE(candidate.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(candidate.locked);
+    QVERIFY(candidate.reason.contains("Anime locked"));
+}
+
+void TestHybridDeletionFactors::testEpisodeLockProtectsFileWithStaleCache()
+{
+    insertAnime(76, 12);
+    insertFile(1, 76, 761, 1011, 200LL * 1024 * 1024, "/test/ep-locked.mkv", 1);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (NULL, 761, 1)"));
+    QVERIFY(q.exec("UPDATE mylist SET deletion_locked = 0 WHERE lid = 1"));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate candidate = classifier.classify(1);
+    QCOMPARE(candidate.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(candidate.locked);
+    QVERIFY(candidate.reason.contains("Episode locked"));
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

@@ -257,10 +257,13 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
         c.reason = "Marked as deleted";
         return c;
     }
-    if (deletionLocked > 0) {
+    const bool animeLocked = m_lockManager.isAnimeLocked(c.aid);
+    const bool episodeLocked = m_lockManager.isEpisodeLocked(c.eid);
+    if (deletionLocked > 0 || animeLocked || episodeLocked) {
         c.tier   = DeletionTier::PROTECTED;
         c.locked = true;
-        c.reason = m_lockManager.isAnimeLocked(c.aid)
+        const bool reasonIsAnime = animeLocked || (!episodeLocked && deletionLocked == 2);
+        c.reason = reasonIsAnime
                    ? "Anime locked (highest rated kept)"
                    : "Episode locked (highest rated kept)";
         return c;
