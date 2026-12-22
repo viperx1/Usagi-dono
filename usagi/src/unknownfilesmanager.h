@@ -11,6 +11,7 @@
 #include <QHBoxLayout>
 #include <QCompleter>
 #include <QMap>
+#include <QList>
 #include <QStringList>
 #include "localfileinfo.h"
 
@@ -194,6 +195,19 @@ private:
      * @param removedRow Row that was removed
      */
     void reindexFilesData(int removedRow);
+
+    /**
+     * @brief Resolve action target rows for a button click
+     * @param clickedRow Row whose action button was clicked
+     * @return Selected rows when clickedRow is inside the selection, otherwise clickedRow
+     */
+    QList<int> actionTargetRows(int clickedRow) const;
+
+    /**
+     * @brief Remove multiple rows and compact the row-indexed data map
+     * @param rows Row indices to remove
+     */
+    void removeFileRows(const QList<int>& rows);
     
     // Member Variables
     AniDBApi *m_api;                              // AniDB API instance

@@ -8,6 +8,8 @@
 #include <QMessageBox>
 #include <QScrollBar>
 #include <QHeaderView>
+#include <QSet>
+#include <algorithm>
 
 UnknownFilesManager::UnknownFilesManager(AniDBApi *api, HasherCoordinator *hasherCoord, QObject *parent)
     : QObject(parent)
@@ -42,7 +44,7 @@ void UnknownFilesManager::createUI()
     m_tableWidget->setMinimumHeight(60);
     m_tableWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     m_tableWidget->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_tableWidget->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_tableWidget->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_tableWidget->setEditTriggers(QAbstractItemView::NoEditTriggers);
     
     // Create the title label
@@ -390,173 +392,299 @@ void UnknownFilesManager::onBindClicked(int row, const QString& epno)
     }
 }
 
+QList<int> UnknownFilesManager::actionTargetRows(int clickedRow) const
+{
+    QList<int> selectedRows;
+    if (m_tableWidget->selectionModel()) {
+        const QModelIndexList selectedIndexes =
+            m_tableWidget->selectionModel()->selectedRows();
+        for (const QModelIndex &index : selectedIndexes) {
+            const int row = index.row();
+            if (row >= 0 && row < m_tableWidget->rowCount() &&
+                m_filesData.contains(row)) {
+                selectedRows.append(row);
+            }
+        }
+    }
+
+    std::sort(selectedRows.begin(), selectedRows.end());
+    selectedRows.erase(std::unique(selectedRows.begin(), selectedRows.end()),
+                       selectedRows.end());
+
+    // A button click on any row that is part of the current selection applies
+    // the action to the whole selection. A click outside the selection keeps
+    // the original single-row behavior.
+    if (clickedRow >= 0 && selectedRows.contains(clickedRow)) {
+        return selectedRows;
+    }
+    if (clickedRow >= 0 && clickedRow < m_tableWidget->rowCount() &&
+        m_filesData.contains(clickedRow)) {
+        return QList<int>{clickedRow};
+    }
+    return {};
+}
+
+void UnknownFilesManager::removeFileRows(const QList<int>& rows)
+{
+    QList<int> uniqueRows;
+    QSet<int> removedSet;
+    for (int row : rows) {
+        if (row >= 0 && row < m_tableWidget->rowCount() &&
+            m_filesData.contains(row) && !removedSet.contains(row)) {
+            removedSet.insert(row);
+            uniqueRows.append(row);
+        }
+    }
+    if (uniqueRows.isEmpty()) {
+        return;
+    }
+
+    std::sort(uniqueRows.begin(), uniqueRows.end());
+
+    // Save scroll position before removing rows.
+    const int scrollPos = m_tableWidget->verticalScrollBar()->value();
+
+    for (int row : uniqueRows) {
+        // Disconnect all button signals for this row.
+        QWidget *cellWidget = m_tableWidget->cellWidget(row, 3);
+        if (cellWidget) {
+            const QList<QPushButton*> buttons = cellWidget->findChildren<QPushButton*>();
+            for (QPushButton* btn : buttons) {
+                disconnect(btn, nullptr, this, nullptr);
+            }
+        }
+    }
+
+    // Remove from highest row to lowest so remaining row indices stay valid.
+    for (auto it = uniqueRows.crbegin(); it != uniqueRows.crend(); ++it) {
+        m_tableWidget->removeRow(*it);
+    }
+
+    // Compact the row-indexed data map once after all removals.
+    QMap<int, LocalFileInfo> newMap;
+    int newRow = 0;
+    for (auto it = m_filesData.constBegin(); it != m_filesData.constEnd(); ++it) {
+        if (!removedSet.contains(it.key())) {
+            newMap.insert(newRow++, it.value());
+        }
+    }
+    m_filesData = newMap;
+
+    m_tableWidget->verticalScrollBar()->setValue(scrollPos);
+
+    if (m_tableWidget->rowCount() == 0) {
+        m_containerWidget->hide();
+    }
+}
+
 void UnknownFilesManager::onNotAnimeClicked(int row)
 {
-    if(!m_filesData.contains(row))
-    {
+    const QList<int> rows = actionTargetRows(row);
+    if (rows.isEmpty()) {
         LOG(QString("Error: Unknown file data not found for row %1").arg(row));
         return;
     }
-    
-    LocalFileInfo &fileInfo = m_filesData[row];
-    
-    LOG(QString("Marking file as not anime: %1").arg(fileInfo.filename()));
-    
-    // Mark the file in local_files as not anime (binding_status 2)
-    m_api->UpdateLocalFileBindingStatus(fileInfo.filepath(), 2);
-    
-    // Remove from unknown files widget
-    m_tableWidget->removeRow(row);
-    m_filesData.remove(row);
-    reindexFilesData(row);
-    
-    // Hide the widget if no more unknown files
-    if(m_tableWidget->rowCount() == 0)
-    {
-        m_containerWidget->hide();
+
+    QList<LocalFileInfo> files;
+    files.reserve(rows.size());
+    for (int targetRow : rows) {
+        files.append(m_filesData.value(targetRow));
+    }
+
+    for (const LocalFileInfo &fileInfo : files) {
+        LOG(QString("Marking file as not anime: %1").arg(fileInfo.filename()));
+        // Mark the file in local_files as not anime (binding_status 2)
+        if (m_api) {
+            m_api->UpdateLocalFileBindingStatus(fileInfo.filepath(), 2);
+        }
+    }
+
+    removeFileRows(rows);
+
+    if (files.size() == 1) {
+        LOG(QString("Marked file as not anime: %1").arg(files.first().filename()));
+    } else {
+        LOG(QString("Marked %1 files as not anime").arg(files.size()));
     }
 }
 
 void UnknownFilesManager::onRecheckClicked(int row)
 {
-    if(!m_filesData.contains(row))
-    {
+    const QList<int> rows = actionTargetRows(row);
+    if (rows.isEmpty()) {
         LOG(QString("Error: Unknown file data not found for row %1").arg(row));
         return;
     }
-    
-    LocalFileInfo &fileInfo = m_filesData[row];
-    
-    LOG(QString("Re-checking file against AniDB: %1").arg(fileInfo.filename()));
-    LOG(QString("Hash: %1, Size: %2").arg(fileInfo.hash()).arg(fileInfo.size()));
-    
-    // Emit signal to add file to hashes table for checking
-    QFileInfo qFileInfo(fileInfo.filepath());
-    emit fileNeedsHashing(qFileInfo, Qt::Unchecked, fileInfo.hash());
-    
-    // Call MylistAdd API with the hash and size
-    QString tag = m_api->MylistAdd(fileInfo.size(), fileInfo.hash(), 
-                                    m_hasherCoordinator->getMarkWatched()->checkState(), 
-                                    m_hasherCoordinator->getHasherFileState()->currentIndex(), 
-                                    m_hasherCoordinator->getStorage()->text());
-    
-    LOG(QString("Sent re-check request with tag: %1").arg(tag));
-    LOG(QString("Re-check initiated for file: %1").arg(fileInfo.filename()));
-    
+
+    for (int targetRow : rows) {
+        const LocalFileInfo fileInfo = m_filesData.value(targetRow);
+
+        LOG(QString("Re-checking file against AniDB: %1").arg(fileInfo.filename()));
+        LOG(QString("Hash: %1, Size: %2").arg(fileInfo.hash()).arg(fileInfo.size()));
+
+        // Emit signal to add file to hashes table for checking
+        QFileInfo qFileInfo(fileInfo.filepath());
+        emit fileNeedsHashing(qFileInfo, Qt::Unchecked, fileInfo.hash());
+
+        if (m_api) {
+            Qt::CheckState markWatched = Qt::Unchecked;
+            int fileState = 0;
+            QString storage;
+            if (m_hasherCoordinator) {
+                if (m_hasherCoordinator->getMarkWatched()) {
+                    markWatched = m_hasherCoordinator->getMarkWatched()->checkState();
+                }
+                if (m_hasherCoordinator->getHasherFileState()) {
+                    fileState = m_hasherCoordinator->getHasherFileState()->currentIndex();
+                }
+                if (m_hasherCoordinator->getStorage()) {
+                    storage = m_hasherCoordinator->getStorage()->text();
+                }
+            }
+
+            // Call MylistAdd API with the hash and size
+            QString tag = m_api->MylistAdd(fileInfo.size(), fileInfo.hash(),
+                                           markWatched, fileState, storage);
+
+            LOG(QString("Sent re-check request with tag: %1").arg(tag));
+            LOG(QString("Re-check initiated for file: %1").arg(fileInfo.filename()));
+        }
+    }
+
     // Request hasher to start if not already running
     emit requestStartHasher();
 }
 
 void UnknownFilesManager::onDeleteClicked(int row)
 {
-    if(!m_filesData.contains(row))
-    {
+    const QList<int> rows = actionTargetRows(row);
+    if (rows.isEmpty()) {
         LOG(QString("Error: Unknown file data not found for row %1").arg(row));
         return;
     }
-    
-    LocalFileInfo fileInfo = m_filesData[row];  // Copy to avoid invalidation
-    
-    LOG(QString("Delete button clicked for file: %1").arg(fileInfo.filename()));
-    
+
+    QList<LocalFileInfo> files;
+    files.reserve(rows.size());
+    for (int targetRow : rows) {
+        files.append(m_filesData.value(targetRow));
+    }
+
+    const bool multiple = files.size() > 1;
+
+    LOG(QString("Delete button clicked for %1 file(s)").arg(files.size()));
+    for (const LocalFileInfo &fileInfo : files) {
+        LOG(QString("Delete button clicked for file: %1").arg(fileInfo.filename()));
+    }
+
+    QString questionText;
+    if (!multiple) {
+        questionText = QString("Are you sure you want to permanently delete this file?\n\n"
+                               "File: %1\n\n"
+                               "This action cannot be undone!")
+                           .arg(files.first().filename());
+    } else {
+        QStringList names;
+        const int maxListed = 10;
+        for (int i = 0; i < files.size() && i < maxListed; ++i) {
+            names.append(files.at(i).filename());
+        }
+        QString fileList = names.join("\n");
+        if (files.size() > maxListed) {
+            fileList += QString("\n... and %1 more").arg(files.size() - maxListed);
+        }
+        questionText = QString("Are you sure you want to permanently delete these %1 files?\n\n"
+                               "%2\n\n"
+                               "This action cannot be undone!")
+                           .arg(files.size())
+                           .arg(fileList);
+    }
+
     // Show confirmation dialog
     QMessageBox::StandardButton reply = QMessageBox::question(
-        nullptr, 
+        nullptr,
         "Confirm File Deletion",
-        QString("Are you sure you want to permanently delete this file?\n\n"
-                "File: %1\n\n"
-                "This action cannot be undone!")
-            .arg(fileInfo.filename()),
+        questionText,
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No
     );
-    
-    if(reply != QMessageBox::Yes)
-    {
-        LOG(QString("File deletion cancelled by user: %1").arg(fileInfo.filename()));
+
+    if (reply != QMessageBox::Yes) {
+        LOG(QString("File deletion cancelled by user for %1 file(s)").arg(files.size()));
         return;
     }
-    
-    // Attempt to delete the physical file
-    QFile file(fileInfo.filepath());
-    if(!file.exists())
-    {
-        LOG(QString("Error: File does not exist: %1").arg(fileInfo.filepath()));
-        QMessageBox::warning(nullptr, "File Not Found", 
-            QString("The file no longer exists:\n%1").arg(fileInfo.filepath()));
-        
-        // Save scroll position before removing row
-        int scrollPos = m_tableWidget->verticalScrollBar()->value();
-        
-        // Disconnect all button signals for this row
-        QWidget *cellWidget = m_tableWidget->cellWidget(row, 3);
-        if (cellWidget) {
-            QList<QPushButton*> buttons = cellWidget->findChildren<QPushButton*>();
-            for (QPushButton* btn : buttons) {
-                disconnect(btn, nullptr, this, nullptr);
+
+    QList<int> rowsToRemove;
+    QStringList deletedNames;
+    QStringList missingNames;
+    QStringList failedErrors;
+
+    for (int i = 0; i < rows.size(); ++i) {
+        const int targetRow = rows.at(i);
+        const LocalFileInfo &fileInfo = files.at(i);
+
+        // Attempt to delete the physical file
+        QFile file(fileInfo.filepath());
+        if (!file.exists()) {
+            LOG(QString("Error: File does not exist: %1").arg(fileInfo.filepath()));
+            missingNames.append(fileInfo.filename());
+            rowsToRemove.append(targetRow);
+            continue;
+        }
+
+        if (file.remove()) {
+            LOG(QString("Successfully deleted file: %1").arg(fileInfo.filepath()));
+
+            // Update database to mark file as deleted
+            if (m_api) {
+                m_api->UpdateLocalFileStatus(fileInfo.filepath(), 4); // 4 = deleted
             }
+
+            deletedNames.append(fileInfo.filename());
+            rowsToRemove.append(targetRow);
+        } else {
+            LOG(QString("Error: Failed to delete file: %1").arg(fileInfo.filepath()));
+            failedErrors.append(QString("%1\n\nError: %2")
+                                    .arg(fileInfo.filepath(), file.errorString()));
         }
-        
-        // Remove from UI anyway since file doesn't exist
-        m_tableWidget->removeRow(row);
-        m_filesData.remove(row);
-        reindexFilesData(row);
-        
-        // Restore scroll position
-        m_tableWidget->verticalScrollBar()->setValue(scrollPos);
-        
-        // Hide container if empty
-        if(m_tableWidget->rowCount() == 0)
-        {
-            m_containerWidget->hide();
+    }
+
+    removeFileRows(rowsToRemove);
+
+    if (!multiple) {
+        if (!missingNames.isEmpty()) {
+            QMessageBox::warning(nullptr, "File Not Found",
+                QString("The file no longer exists:\n%1").arg(missingNames.first()));
+        } else if (!failedErrors.isEmpty()) {
+            QMessageBox::critical(nullptr, "Delete Failed",
+                QString("Failed to delete file:\n%1").arg(failedErrors.first()));
+        } else if (!deletedNames.isEmpty()) {
+            QMessageBox::information(nullptr, "File Deleted",
+                QString("File successfully deleted:\n%1").arg(deletedNames.first()));
         }
-        
         return;
     }
-    
-    // Delete the file
-    if(file.remove())
-    {
-        LOG(QString("Successfully deleted file: %1").arg(fileInfo.filepath()));
-        
-        // Update database to mark file as deleted
-        m_api->UpdateLocalFileStatus(fileInfo.filepath(), 4); // 4 = deleted
-        
-        // Save scroll position before removing row
-        int scrollPos = m_tableWidget->verticalScrollBar()->value();
-        
-        // Disconnect all button signals for this row
-        QWidget *cellWidget = m_tableWidget->cellWidget(row, 3);
-        if (cellWidget) {
-            QList<QPushButton*> buttons = cellWidget->findChildren<QPushButton*>();
-            for (QPushButton* btn : buttons) {
-                disconnect(btn, nullptr, this, nullptr);
+
+    if (!deletedNames.isEmpty() || !missingNames.isEmpty()) {
+        QStringList lines;
+        if (!deletedNames.isEmpty()) {
+            lines.append(QString("Successfully deleted %1 file(s):").arg(deletedNames.size()));
+            for (const QString &name : deletedNames) {
+                lines.append(name);
             }
         }
-        
-        // Remove from UI
-        m_tableWidget->removeRow(row);
-        m_filesData.remove(row);
-        reindexFilesData(row);
-        
-        // Restore scroll position
-        m_tableWidget->verticalScrollBar()->setValue(scrollPos);
-        
-        // Hide container if empty
-        if(m_tableWidget->rowCount() == 0)
-        {
-            m_containerWidget->hide();
+        if (!missingNames.isEmpty()) {
+            lines.append(QString("Removed %1 missing file(s) from the list:").arg(missingNames.size()));
+            for (const QString &name : missingNames) {
+                lines.append(name);
+            }
         }
-        
-        QMessageBox::information(nullptr, "File Deleted", 
-            QString("File successfully deleted:\n%1").arg(fileInfo.filename()));
+        QMessageBox::information(nullptr, "Files Deleted", lines.join("\n"));
     }
-    else
-    {
-        LOG(QString("Error: Failed to delete file: %1").arg(fileInfo.filepath()));
-        QMessageBox::critical(nullptr, "Delete Failed", 
-            QString("Failed to delete file:\n%1\n\nError: %2")
-                .arg(fileInfo.filepath(), file.errorString()));
+    if (!failedErrors.isEmpty()) {
+        QMessageBox::critical(nullptr, "Delete Failed",
+            QString("Failed to delete %1 file(s):\n%2")
+                .arg(failedErrors.size())
+                .arg(failedErrors.join("\n\n")));
     }
 }
 
