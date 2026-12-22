@@ -1107,16 +1107,19 @@ Window::Window()
         } else {
             sessionThresholdValueSpinBox->setSuffix(" %");
         }
+        updateDeletionTrayAlert();
     });
     connect(sessionThresholdValueSpinBox, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double value) {
         if (watchSessionManager) {
             watchSessionManager->setDeletionThresholdValue(value);
         }
+        updateDeletionTrayAlert();
     });
     connect(sessionAutoMarkDeletionCheckbox, &QCheckBox::clicked, this, [this](bool checked) {
         if (watchSessionManager) {
             watchSessionManager->setAutoMarkDeletionEnabled(checked);
         }
+        updateDeletionTrayAlert();
     });
     connect(sessionEnableAutoDeletionCheckbox, &QCheckBox::clicked, this, [this](bool checked) {
         if (watchSessionManager) {
@@ -1265,22 +1268,19 @@ Window::Window()
     // Refresh Current Choice tab when queue changes or the tab is opened
     connect(deletionQueue, &DeletionQueue::queueRebuilt, this, [this]() {
         if (currentChoiceWidget) currentChoiceWidget->refresh();
-        if (trayIconManager && deletionQueue) {
-            const MainThreadPhaseGuard phaseGuard("Window::queueRebuilt tray");
-            trayIconManager->setDeletionAlertVisible(deletionQueue->needsUserChoice());
-        }
+        updateDeletionSpaceIndicator();
+        updateDeletionTrayAlert();
     });
     connect(tabwidget, &QTabWidget::currentChanged, this, [this](int index) {
         if (currentChoiceWidget && tabwidget->widget(index) == pageCurrentChoiceParent) {
             currentChoiceWidget->refresh();
+            updateDeletionSpaceIndicator();
         }
     });
     
     // Wire tray icon ❗ to deletion queue choice needed
     connect(deletionQueue, &DeletionQueue::choiceNeeded, this, [this]() {
-        if (trayIconManager) {
-            trayIconManager->setDeletionAlertVisible(true);
-        }
+        updateDeletionTrayAlert();
     });
     
     // Record deletion history for the Deletion tab and schedule the queue
@@ -1307,6 +1307,7 @@ Window::Window()
         if (currentChoiceWidget && watchSessionManager) {
             const MainThreadPhaseGuard phaseGuard("Window::fileDeleted preview");
             currentChoiceWidget->setPreviewMode(!watchSessionManager->isDeletionNeeded());
+            updateDeletionSpaceIndicator();
         }
         if (deletionQueue) {
             const MainThreadPhaseGuard phaseGuard("Window::fileDeleted scheduleRebuild");
@@ -1440,6 +1441,8 @@ Window::Window()
             this, &Window::onTrayShowHideRequested);
     connect(trayIconManager, &TrayIconManager::exitRequested, 
             this, &Window::onTrayExitRequested);
+    updateDeletionSpaceIndicator();
+    updateDeletionTrayAlert();
     
     if (traySettingsManager) {
         traySettingsManager->applyAvailability(trayIconManager);
@@ -1463,6 +1466,30 @@ Window::Window()
     this->setLayout(layout);
 
 
+}
+
+void Window::updateDeletionSpaceIndicator()
+{
+    if (!currentChoiceWidget || !watchSessionManager) return;
+    qint64 usedBytes = 0;
+    qint64 totalBytes = 0;
+    watchSessionManager->getMonitoredSpaceUsage(usedBytes, totalBytes);
+    currentChoiceWidget->updateSpaceIndicator(usedBytes, totalBytes);
+    LOG(QString("[Deletion] Space indicator updated: used=%1 GB total=%2 GB")
+        .arg(usedBytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1)
+        .arg(totalBytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 0));
+}
+
+void Window::updateDeletionTrayAlert()
+{
+    if (!trayIconManager) return;
+    const bool deletionNeeded = watchSessionManager && watchSessionManager->isDeletionNeeded();
+    const bool choiceNeeded = deletionNeeded && deletionQueue && deletionQueue->needsUserChoice();
+    trayIconManager->setDeletionAlertVisible(choiceNeeded);
+    LOG(QString("[Deletion] Tray alert updated: visible=%1 deletionNeeded=%2 needsUserChoice=%3")
+        .arg(choiceNeeded ? 1 : 0)
+        .arg(deletionNeeded ? 1 : 0)
+        .arg((deletionQueue && deletionQueue->needsUserChoice()) ? 1 : 0));
 }
 
 void Window::runDeletionCycle(bool manualTrigger)
@@ -1513,7 +1540,7 @@ void Window::runDeletionCycle(bool manualTrigger)
     // Tier 4 (learned preference): show A vs B if untrained/low-confidence.
     if (deletionQueue->needsUserChoice()) {
         LOG(QString("[Deletion] User choice needed for lid=%1").arg(candidate->lid));
-        if (trayIconManager) trayIconManager->setDeletionAlertVisible(true);
+        updateDeletionTrayAlert();
         if (currentChoiceWidget) currentChoiceWidget->refresh();
         return;
     }

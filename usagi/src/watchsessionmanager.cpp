@@ -534,6 +534,16 @@ int WatchSessionManager::getTotalEpisodesForAnime(int aid) const
     return DEFAULT_EPISODE_COUNT;
 }
 
+void WatchSessionManager::getMonitoredSpaceUsage(qint64 &usedBytes, qint64 &totalBytes) const
+{
+    const MainThreadPhaseGuard phaseGuard("WatchSessionManager::getMonitoredSpaceUsage");
+    QString pathToMonitor = m_watchedPath.isEmpty() ? QCoreApplication::applicationDirPath() : m_watchedPath;
+    QStorageInfo storage(pathToMonitor);
+    totalBytes = storage.bytesTotal();
+    const qint64 availableBytes = storage.bytesAvailable();
+    usedBytes = totalBytes - availableBytes;
+}
+
 bool WatchSessionManager::isDeletionNeeded() const
 {
     const MainThreadPhaseGuard phaseGuard("WatchSessionManager::isDeletionNeeded");

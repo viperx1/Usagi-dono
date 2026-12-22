@@ -29,6 +29,7 @@ private slots:
     void testAheadBuffer();
     void testDeletionThreshold();
     void testAutoMarkDeletion();
+    void testMonitoredSpaceUsage();
     
     // Anime relations tests
     void testGetOriginalPrequel();
@@ -357,6 +358,17 @@ void TestWatchSessionManager::testDeletionThreshold()
     manager = new WatchSessionManager();
     QCOMPARE(manager->getDeletionThresholdType(), DeletionThresholdType::Percentage);
     QCOMPARE(manager->getDeletionThresholdValue(), 25.0);
+}
+
+void TestWatchSessionManager::testMonitoredSpaceUsage()
+{
+    manager->setWatchedPath(QDir::tempPath());
+    qint64 usedBytes = -1;
+    qint64 totalBytes = -1;
+    manager->getMonitoredSpaceUsage(usedBytes, totalBytes);
+    QVERIFY(totalBytes > 0);
+    QVERIFY(usedBytes >= 0);
+    QVERIFY(usedBytes <= totalBytes);
 }
 
 void TestWatchSessionManager::testAutoMarkDeletion()

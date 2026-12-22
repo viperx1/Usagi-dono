@@ -233,6 +233,13 @@ public:
      * so that space monitoring applies to the correct drive.
      */
     void setWatchedPath(const QString& path);
+
+    /**
+     * @brief Get used and total bytes on the monitored drive
+     * @param usedBytes Receives used bytes (total minus available)
+     * @param totalBytes Receives total capacity in bytes
+     */
+    void getMonitoredSpaceUsage(qint64 &usedBytes, qint64 &totalBytes) const;
     
     /**
      * @brief Check if actual file deletion is enabled

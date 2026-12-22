@@ -585,6 +585,12 @@ private:
     // manualTrigger bypasses the space-threshold check (used by Run Now).
     void runDeletionCycle(bool manualTrigger);
 
+    // Refresh the deletion tab space indicator from the monitored drive.
+    void updateDeletionSpaceIndicator();
+
+    // Show the tray alert only when low space actually requires a user choice.
+    void updateDeletionTrayAlert();
+
     // Auto-start helper methods
     void setAutoStartEnabled(bool enabled);
     bool isAutoStartEnabled();
