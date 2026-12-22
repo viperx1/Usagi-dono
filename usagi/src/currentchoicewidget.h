@@ -97,6 +97,9 @@ private:
     void populateQueue();
     void populateHistory();
     void clearAvsB();
+    enum class PreviewPinKind { None, QueueItem, HistoryEntry };
+    void clearPreviewPin();
+    bool restorePinnedPreview();
     void showCandidateInAvsB(const DeletionCandidate &c, bool isLocked);
     void showCandidatePair(const DeletionCandidate &a, const DeletionCandidate &b,
                            const QString &promptReason = QString());
@@ -138,6 +141,9 @@ private:
     bool m_readOnlyMode = false;
     bool m_previewMode  = true;
     bool m_deletePending = false;
+    PreviewPinKind m_previewPin = PreviewPinKind::None;
+    int m_previewPinLid = -1;
+    int m_previewPinHistoryId = -1;
 
     // ── Header ──
     QLabel *m_previewLabel;

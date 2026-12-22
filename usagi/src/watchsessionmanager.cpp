@@ -534,32 +534,25 @@ int WatchSessionManager::getTotalEpisodesForAnime(int aid) const
     return DEFAULT_EPISODE_COUNT;
 }
 
-void WatchSessionManager::getMonitoredSpaceUsage(qint64 &usedBytes, qint64 &totalBytes) const
+DeletionSpaceStatus WatchSessionManager::deletionSpaceStatus() const
 {
-    const MainThreadPhaseGuard phaseGuard("WatchSessionManager::getMonitoredSpaceUsage");
-    QString pathToMonitor = m_watchedPath.isEmpty() ? QCoreApplication::applicationDirPath() : m_watchedPath;
-    QStorageInfo storage(pathToMonitor);
-    totalBytes = storage.bytesTotal();
-    const qint64 availableBytes = storage.bytesAvailable();
-    usedBytes = totalBytes - availableBytes;
-}
+    const MainThreadPhaseGuard phaseGuard("WatchSessionManager::deletionSpaceStatus");
+    DeletionSpaceStatus status;
 
-bool WatchSessionManager::isDeletionNeeded() const
-{
-    const MainThreadPhaseGuard phaseGuard("WatchSessionManager::isDeletionNeeded");
-    if (!m_autoMarkDeletionEnabled) {
-        return false;
-    }
-    
     // Get available space on the watched drive (or application directory if not set)
-    QString pathToMonitor = m_watchedPath.isEmpty() ? QCoreApplication::applicationDirPath() : m_watchedPath;
+    const QString pathToMonitor = m_watchedPath.isEmpty() ? QCoreApplication::applicationDirPath() : m_watchedPath;
     QStorageInfo storage(pathToMonitor);
-    qint64 availableBytes = storage.bytesAvailable();
-    qint64 totalBytes = storage.bytesTotal();
-    
-    double availableGB = availableBytes / (1024.0 * 1024.0 * 1024.0);
-    double totalGB = totalBytes / (1024.0 * 1024.0 * 1024.0);
-    
+    status.totalBytes = storage.bytesTotal();
+    status.availableBytes = storage.bytesAvailable();
+    status.usedBytes = status.totalBytes - status.availableBytes;
+
+    if (!m_autoMarkDeletionEnabled) {
+        return status;
+    }
+
+    const double availableGB = status.availableBytes / (1024.0 * 1024.0 * 1024.0);
+    const double totalGB = status.totalBytes / (1024.0 * 1024.0 * 1024.0);
+
     double threshold = 0;
     if (m_thresholdType == DeletionThresholdType::FixedGB) {
         threshold = m_thresholdValue;
@@ -567,9 +560,23 @@ bool WatchSessionManager::isDeletionNeeded() const
         // Percentage threshold type: use totalGB to calculate threshold
         threshold = (m_thresholdValue / 100.0) * totalGB;
     }
-    
-    // Return true if below threshold
-    return availableGB < threshold;
+
+    status.deletionNeeded = availableGB < threshold;
+    return status;
+}
+
+void WatchSessionManager::getMonitoredSpaceUsage(qint64 &usedBytes, qint64 &totalBytes) const
+{
+    const MainThreadPhaseGuard phaseGuard("WatchSessionManager::getMonitoredSpaceUsage");
+    const DeletionSpaceStatus status = deletionSpaceStatus();
+    usedBytes = status.usedBytes;
+    totalBytes = status.totalBytes;
+}
+
+bool WatchSessionManager::isDeletionNeeded() const
+{
+    const MainThreadPhaseGuard phaseGuard("WatchSessionManager::isDeletionNeeded");
+    return deletionSpaceStatus().deletionNeeded;
 }
 
 bool WatchSessionManager::deleteFile(int lid, bool deleteFromDisk)

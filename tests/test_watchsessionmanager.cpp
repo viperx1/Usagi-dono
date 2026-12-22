@@ -369,6 +369,20 @@ void TestWatchSessionManager::testMonitoredSpaceUsage()
     QVERIFY(totalBytes > 0);
     QVERIFY(usedBytes >= 0);
     QVERIFY(usedBytes <= totalBytes);
+
+    manager->setAutoMarkDeletionEnabled(false);
+    const DeletionSpaceStatus idle = manager->deletionSpaceStatus();
+    QVERIFY(idle.totalBytes > 0);
+    QVERIFY(idle.usedBytes >= 0);
+    QCOMPARE(idle.usedBytes + idle.availableBytes, idle.totalBytes);
+    QVERIFY(!idle.deletionNeeded);
+
+    manager->setAutoMarkDeletionEnabled(true);
+    manager->setDeletionThresholdType(DeletionThresholdType::FixedGB);
+    manager->setDeletionThresholdValue(999999.0);
+    const DeletionSpaceStatus low = manager->deletionSpaceStatus();
+    QVERIFY(low.deletionNeeded);
+    QVERIFY(manager->isDeletionNeeded());
 }
 
 void TestWatchSessionManager::testAutoMarkDeletion()

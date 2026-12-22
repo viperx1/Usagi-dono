@@ -17,6 +17,15 @@ enum class DeletionThresholdType {
     Percentage = 1      // Percentage of total drive space
 };
 
+/// @brief Consistent snapshot of monitored drive space and threshold state.
+struct DeletionSpaceStatus
+{
+    qint64 usedBytes = 0;
+    qint64 totalBytes = 0;
+    qint64 availableBytes = 0;
+    bool deletionNeeded = false;
+};
+
 /**
  * @brief Manages watch sessions and file marking for download/deletion
  * 
@@ -128,6 +137,14 @@ public:
      * @return true if space is below threshold and deletion is needed
      */
     bool isDeletionNeeded() const;
+
+    /**
+     * @brief Return one consistent snapshot of drive usage and threshold state.
+     *
+     * The UI uses this single snapshot so the space label, tray alert and
+     * [PREVIEW] mode cannot disagree because of separate storage queries.
+     */
+    DeletionSpaceStatus deletionSpaceStatus() const;
 
     /**
      * @brief Trigger deletion cycle when space is low

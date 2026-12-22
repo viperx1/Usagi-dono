@@ -59,6 +59,14 @@ void CurrentChoiceWidget::refresh()
     populateQueue();
     populateHistory();
 
+    // Keep a user-selected queue/history preview stable across background
+    // queue rebuilds and tab switches. Only fall back to the automatic
+    // choice/first-candidate preview when nothing is pinned or the pinned
+    // item disappeared from the rebuilt queue/history.
+    if (restorePinnedPreview()) {
+        return;
+    }
+
     if (m_queue.needsUserChoice()) {
         const DeletionChoicePrompt choice = m_queue.getChoice();
         if (choice.hasSecond()) {
@@ -210,6 +218,7 @@ void CurrentChoiceWidget::setupAvsBGroupBox()
     connect(m_deleteBButton, &QPushButton::clicked, this, &CurrentChoiceWidget::onDeleteBClicked);
     connect(m_skipButton,    &QPushButton::clicked, this, &CurrentChoiceWidget::onSkipClicked);
     connect(m_backToQueueButton, &QPushButton::clicked, this, [this]() {
+        clearPreviewPin();
         m_readOnlyMode = false;
         refresh();
     });
@@ -529,6 +538,49 @@ void CurrentChoiceWidget::clearAvsB()
     m_deleteBButton->setVisible(false);
     m_skipButton->setVisible(false);
     m_backToQueueButton->setVisible(false);
+}
+
+void CurrentChoiceWidget::clearPreviewPin()
+{
+    m_previewPin = PreviewPinKind::None;
+    m_previewPinLid = -1;
+    m_previewPinHistoryId = -1;
+}
+
+bool CurrentChoiceWidget::restorePinnedPreview()
+{
+    if (m_previewPin == PreviewPinKind::QueueItem) {
+        for (const DeletionCandidate &c : m_queue.lockedFiles()) {
+            if (c.lid == m_previewPinLid) {
+                showCandidateInAvsB(c, true);
+                return true;
+            }
+        }
+        const auto &candidates = m_queue.candidates();
+        for (int i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].lid == m_previewPinLid) {
+                showQueueCandidate(candidates[i], i);
+                return true;
+            }
+        }
+    } else if (m_previewPin == PreviewPinKind::HistoryEntry) {
+        const QList<DeletionHistoryEntry> entries = m_history.allEntries(5000);
+        for (const DeletionHistoryEntry &e : entries) {
+            if (e.id == m_previewPinHistoryId) {
+                populateAvsBReadOnly(e);
+                return true;
+            }
+        }
+    }
+
+    if (m_previewPin != PreviewPinKind::None) {
+        LOG(QString("[Choice] pinned preview no longer available kind=%1 lid=%2 historyId=%3")
+            .arg(m_previewPin == PreviewPinKind::QueueItem ? QStringLiteral("queue")
+                                                           : QStringLiteral("history"))
+            .arg(m_previewPinLid).arg(m_previewPinHistoryId));
+        clearPreviewPin();
+    }
+    return false;
 }
 
 void CurrentChoiceWidget::populateWeights()
@@ -1112,6 +1164,7 @@ void CurrentChoiceWidget::onSkipClicked()
         .arg(m_currentBLid > 0 ? "avsb" : "single")
         .arg(m_currentTarget.isEmpty() ? QStringLiteral("<none>") : m_currentTarget)
         .arg(m_currentALid).arg(m_currentBLid));
+    clearPreviewPin();
     clearAvsB();
 }
 
@@ -1273,6 +1326,9 @@ void CurrentChoiceWidget::onQueueItemClicked(QTreeWidgetItem *item, int /*column
     if (isLocked) {
         for (const DeletionCandidate &c : m_queue.lockedFiles()) {
             if (c.lid == lid) {
+                m_previewPin = PreviewPinKind::QueueItem;
+                m_previewPinLid = lid;
+                m_previewPinHistoryId = -1;
                 showCandidateInAvsB(c, true);
                 break;
             }
@@ -1288,6 +1344,9 @@ void CurrentChoiceWidget::onQueueItemClicked(QTreeWidgetItem *item, int /*column
         LOG(QString("[Queue] Found candidate lid=%1 tier=%2 replacementLid=%3")
             .arg(c.lid).arg(c.tier).arg(c.replacementLid));
 
+        m_previewPin = PreviewPinKind::QueueItem;
+        m_previewPinLid = lid;
+        m_previewPinHistoryId = -1;
         showQueueCandidate(c, i);
         break;
     }
@@ -1301,6 +1360,9 @@ void CurrentChoiceWidget::onHistoryItemClicked(QTreeWidgetItem *item, int /*colu
     QList<DeletionHistoryEntry> entries = m_history.allEntries(5000);
     for (const DeletionHistoryEntry &e : entries) {
         if (e.id == historyId) {
+            m_previewPin = PreviewPinKind::HistoryEntry;
+            m_previewPinLid = -1;
+            m_previewPinHistoryId = historyId;
             populateAvsBReadOnly(e);
             break;
         }
