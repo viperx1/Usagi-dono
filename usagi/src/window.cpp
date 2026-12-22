@@ -2800,11 +2800,12 @@ void unknown_files_::updateVisibleCellWidgets(bool force)
 void unknown_files_::applyCellWidgetVisibilityForRow(int row)
 {
     if (m_bulkInsert) {
-        // Still hide row widgets if the table is not visible; geometry is
-        // assigned later when the view becomes visible.
-        if (!isVisible()) {
-            setCellWidgetsRowVisible(row, false);
-        }
+        // New cell widgets are created visible by QTableWidget. Hide them
+        // immediately during bulk insertion regardless of the table's current
+        // visibility; otherwise rows that are not in the viewport can remain
+        // shown on top of the first row. Geometry/show runs once after the
+        // whole batch is inserted.
+        setCellWidgetsRowVisible(row, false);
         return;
     }
     const bool visible = isVisible() && m_firstVisibleRow >= 0
