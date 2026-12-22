@@ -156,7 +156,8 @@ public:
     AnimeCard* createCard(int aid);
     
     // Create a standalone card for display purposes (not tracked or added to layout).
-    // The caller owns the returned widget. No signals are connected.
+    // The caller owns the returned widget. Its signals are connected to the
+    // manager and cardCreated is emitted so external card handlers are attached.
     AnimeCard* createStandaloneCard(int aid, QWidget *parent);
     
     // Get cached anime data for filtering/sorting without needing card widgets
@@ -367,6 +368,9 @@ private:
     
     // Load episode data for a card from cache (no SQL queries)
     void loadEpisodesForCardFromCache(AnimeCard *card, int aid, const QList<EpisodeCacheEntry>& episodes);
+
+    // Connect the manager-side handlers shared by tracked and standalone cards
+    void connectCardSignals(AnimeCard *card);
     
     // Request missing anime metadata
     void requestAnimeMetadata(int aid, const QString& reason = QString());

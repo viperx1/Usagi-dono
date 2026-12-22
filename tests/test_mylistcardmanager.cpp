@@ -32,6 +32,7 @@ private slots:
     
     // Test cases
     void testCardCreation();
+    void testStandaloneCardSignals();
     void testCardCaching();
     void testIndividualUpdate();
     void testBatchUpdates();
@@ -241,6 +242,43 @@ void TestMyListCardManager::testCardCreation()
     QVERIFY(manager->hasCard(1));
     QVERIFY(card != nullptr);
     QCOMPARE(card->getAnimeId(), 1);
+}
+
+void TestMyListCardManager::testStandaloneCardSignals()
+{
+    insertTestAnime(1, "Test Anime 1");
+    insertTestEpisode(1, 1, "Episode 1", "1");
+    insertTestMylistEntry(1, 1, 1);
+
+    QList<int> aids;
+    aids.append(1);
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+
+    QSignalSpy createdSpy(manager, &MyListCardManager::cardCreated);
+    AnimeCard *card = manager->createStandaloneCard(1, container);
+    QVERIFY(card != nullptr);
+    QCOMPARE(card->getAnimeId(), 1);
+    QCOMPARE(createdSpy.count(), 1);
+    QCOMPARE(createdSpy.takeFirst().at(0).toInt(), 1);
+    QCOMPARE(createdSpy.isEmpty(), true);
+
+    // Standalone cards must relay lock signals through the manager like
+    // cards tracked in the normal mylist.
+    QSignalSpy lockAnimeSpy(manager, &MyListCardManager::lockAnimeRequested);
+    QSignalSpy unlockAnimeSpy(manager, &MyListCardManager::unlockAnimeRequested);
+    QSignalSpy lockEpisodeSpy(manager, &MyListCardManager::lockEpisodeRequested);
+    QSignalSpy unlockEpisodeSpy(manager, &MyListCardManager::unlockEpisodeRequested);
+
+    card->lockAnimeRequested(1);
+    card->unlockAnimeRequested(1);
+    card->lockEpisodeRequested(1);
+    card->unlockEpisodeRequested(1);
+
+    QCOMPARE(lockAnimeSpy.count(), 1);
+    QCOMPARE(unlockAnimeSpy.count(), 1);
+    QCOMPARE(lockEpisodeSpy.count(), 1);
+    QCOMPARE(unlockEpisodeSpy.count(), 1);
 }
 
 void TestMyListCardManager::testCardCaching()

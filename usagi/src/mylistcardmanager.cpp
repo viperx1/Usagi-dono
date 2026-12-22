@@ -1547,23 +1547,7 @@ AnimeCard* MyListCardManager::createCard(int aid)
     }
     locker.unlock();
     
-    // Connect fetch data request signal from card
-    connect(card, &AnimeCard::fetchDataRequested, this, &MyListCardManager::onFetchDataRequested);
-    
-    // Connect hide card request signal
-    connect(card, &AnimeCard::hideCardRequested, this, &MyListCardManager::onHideCardRequested);
-    
-    // Connect mark episode watched signal
-    connect(card, &AnimeCard::markEpisodeWatchedRequested, this, &MyListCardManager::onMarkEpisodeWatchedRequested);
-    
-    // Connect mark file watched signal
-    connect(card, &AnimeCard::markFileWatchedRequested, this, &MyListCardManager::onMarkFileWatchedRequested);
-    
-    // Connect lock/unlock signals (relay to Window/DeletionLockManager)
-    connect(card, &AnimeCard::lockAnimeRequested, this, &MyListCardManager::lockAnimeRequested);
-    connect(card, &AnimeCard::unlockAnimeRequested, this, &MyListCardManager::unlockAnimeRequested);
-    connect(card, &AnimeCard::lockEpisodeRequested, this, &MyListCardManager::lockEpisodeRequested);
-    connect(card, &AnimeCard::unlockEpisodeRequested, this, &MyListCardManager::unlockEpisodeRequested);
+    connectCardSignals(card);
     
     // Show warning indicator if metadata or poster is missing (instead of auto-fetching)
     if (m_animeNeedingMetadata.contains(aid) || m_animeNeedingPoster.contains(aid)) {
@@ -1620,7 +1604,31 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
     card->setStatistics(data.stats.normalEpisodes(), totalNormal,
                         data.stats.normalViewed(), data.stats.otherEpisodes(), data.stats.otherViewed());
 
+    connectCardSignals(card);
+    emit cardCreated(aid, card);
+
     return card;
+}
+
+void MyListCardManager::connectCardSignals(AnimeCard *card)
+{
+    // Connect fetch data request signal from card
+    connect(card, &AnimeCard::fetchDataRequested, this, &MyListCardManager::onFetchDataRequested);
+
+    // Connect hide card request signal
+    connect(card, &AnimeCard::hideCardRequested, this, &MyListCardManager::onHideCardRequested);
+
+    // Connect mark episode watched signal
+    connect(card, &AnimeCard::markEpisodeWatchedRequested, this, &MyListCardManager::onMarkEpisodeWatchedRequested);
+
+    // Connect mark file watched signal
+    connect(card, &AnimeCard::markFileWatchedRequested, this, &MyListCardManager::onMarkFileWatchedRequested);
+
+    // Connect lock/unlock signals (relay to Window/DeletionLockManager)
+    connect(card, &AnimeCard::lockAnimeRequested, this, &MyListCardManager::lockAnimeRequested);
+    connect(card, &AnimeCard::unlockAnimeRequested, this, &MyListCardManager::unlockAnimeRequested);
+    connect(card, &AnimeCard::lockEpisodeRequested, this, &MyListCardManager::lockEpisodeRequested);
+    connect(card, &AnimeCard::unlockEpisodeRequested, this, &MyListCardManager::unlockEpisodeRequested);
 }
 
 void MyListCardManager::updateCardFromDatabase(int aid)
