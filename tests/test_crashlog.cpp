@@ -3,6 +3,8 @@
 #include <QStandardPaths>
 #include <QDir>
 #include <QThread>
+#include <QProcess>
+#include <csignal>
 #include "../usagi/src/crashlog.h"
 
 class TestCrashLog : public QObject
@@ -19,14 +21,95 @@ private slots:
     void testNoExtraNullBytes();
     void testStackTraceHasFunctionNames();
     void testSymbolResolutionLogging();
+    void testCrashHandlerWritesCompleteLog();
+#ifdef Q_OS_WIN
+    void testCrashHandlerSurvivesStackOverflow();
+#endif
     
 private:
     QTemporaryDir* tempDir;
     QString originalAppDataLocation;
 };
 
+#ifdef Q_OS_WIN
+static volatile int g_stackOverflowSink = 0;
+static volatile int g_keepRecursing = 1;
+static void triggerStackOverflow(int depth)
+{
+    volatile char pad[4096];
+    const int index = depth & 4095;
+    pad[index] = (char)depth;
+    g_stackOverflowSink += pad[index];
+    if (g_keepRecursing) {
+        triggerStackOverflow(depth + 1);
+    }
+}
+#endif
+
+static bool runCrashChild(const QString& mode, QByteArray* content, QString* error)
+{
+    QTemporaryDir crashDir;
+    if (!crashDir.isValid()) {
+        *error = "Could not create temporary directory";
+        return false;
+    }
+
+    QProcess process;
+    process.setWorkingDirectory(crashDir.path());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("USAGI_CRASH_HANDLER_SUBPROCESS", mode);
+    process.setProcessEnvironment(env);
+
+    process.start(QCoreApplication::applicationFilePath(), QStringList() << "-silent");
+    if (!process.waitForStarted(10000)) {
+        *error = process.errorString();
+        return false;
+    }
+    if (!process.waitForFinished(20000)) {
+        process.kill();
+        *error = "Crash helper process did not terminate";
+        return false;
+    }
+    if (process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0) {
+        *error = "Crash helper should terminate abnormally";
+        return false;
+    }
+
+    QFile crashLog(crashDir.path() + "/crash.log");
+    if (!crashLog.exists()) {
+        *error = "Emergency crash.log should be created";
+        return false;
+    }
+    if (!crashLog.open(QIODevice::ReadOnly)) {
+        *error = "Should be able to open emergency crash.log";
+        return false;
+    }
+    *content = crashLog.readAll();
+    crashLog.close();
+    return true;
+}
+
 void TestCrashLog::initTestCase()
 {
+    // When launched as a child process by testCrashHandlerWritesCompleteLog,
+    // install the handler and trigger a real crash so the complete emergency
+    // crash.log path is exercised end-to-end.
+    const QString crashMode = qEnvironmentVariable("USAGI_CRASH_HANDLER_SUBPROCESS");
+    if (!crashMode.isEmpty()) {
+        CrashLog::install();
+#ifdef Q_OS_WIN
+        if (crashMode == "stack_overflow") {
+            triggerStackOverflow(0);
+            return;
+        }
+#endif
+        // Trigger a real memory fault so the platform crash path (SEH on
+        // Windows, signal handler on Unix) is exercised.
+        volatile int *crashPointer = nullptr;
+        *crashPointer = 1;
+        return;
+    }
+
     // Create a temporary directory for test logs
     tempDir = new QTemporaryDir();
     QVERIFY(tempDir->isValid());
@@ -649,6 +732,42 @@ void TestCrashLog::testSymbolResolutionLogging()
     qDebug().noquote() << logContent;
     qDebug() << "=== End of usagi.log ===";
 }
+
+void TestCrashLog::testCrashHandlerWritesCompleteLog()
+{
+    QByteArray content;
+    QString error;
+    QVERIFY2(runCrashChild("fault", &content, &error), qPrintable(error));
+
+    QVERIFY2(content.contains("=== CRASH LOG ==="), "Crash log should contain header");
+    QVERIFY2(content.contains("Crash Reason:"), "Crash log should contain crash reason");
+#ifdef Q_OS_WIN
+    QVERIFY2(content.contains("Exception Code: 0x"), "Windows crash log should contain exception code");
+    QVERIFY2(content.contains("Exception Address:"), "Windows crash log should contain exception address");
+    QVERIFY2(content.contains("Faulting Access: write"), "Access violation log should show write access");
+#endif
+    QVERIFY2(content.contains("Stack Trace"), "Crash log should contain stack trace section");
+    QVERIFY2(content.contains("=== END OF CRASH LOG ==="),
+             "Crash log should contain complete footer even after stack capture");
+}
+
+#ifdef Q_OS_WIN
+void TestCrashLog::testCrashHandlerSurvivesStackOverflow()
+{
+    QByteArray content;
+    QString error;
+    QVERIFY2(runCrashChild("stack_overflow", &content, &error), qPrintable(error));
+
+    QVERIFY2(content.contains("Crash Reason: Stack Overflow"),
+             "Crash log should identify the stack overflow");
+    QVERIFY2(content.contains("Exception Code: 0xc00000fd"),
+             "Crash log should contain the stack overflow exception code");
+    QVERIFY2(content.contains("Stack Trace:"),
+             "Crash log should contain raw stack frames after stack overflow");
+    QVERIFY2(content.contains("=== END OF CRASH LOG ==="),
+             "Crash log should contain complete footer after stack overflow");
+}
+#endif
 
 QTEST_MAIN(TestCrashLog)
 #include "test_crashlog.moc"

@@ -10,6 +10,7 @@
 #include <ctime>
 #include <cstdint>
 #include <cstdio>
+#include <cerrno>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -25,457 +26,385 @@
 #include <sys/stat.h>
 #endif
 
-// Pre-formatted system information buffers for async-signal-safe crash logging
-// These are populated at startup by initSystemInfoBuffers() and used by writeSafeCrashLog()
+static const int kMaxCrashStackFrames = 64;
+
+// Pre-formatted system information buffer for async-signal-safe crash logging.
+// Populated at startup by initSystemInfoBuffers() and used by writeSafeCrashLog().
 static char g_systemInfoBuffer[4096] = {0};
 static bool g_systemInfoInitialized = false;
 
-// Safe string write function for signal handlers
+// Crash-handler scratch storage is kept off the failing thread's stack.
+// A stack overflow leaves too little stack for large local arrays, and the
+// handler must still be able to write useful diagnostics. The crash handler
+// is serialized by g_crashHandlerActive, so these buffers are single-use.
+static void* g_stackFrames[kMaxCrashStackFrames] = {0};
+
+#ifdef Q_OS_WIN
+static volatile LONG g_crashHandlerActive = 0;
+static char g_modulePath[MAX_PATH] = {0};
+#else
+static volatile sig_atomic_t g_crashHandlerActive = 0;
+#endif
+
+struct CrashExtraInfo {
+    bool hasException;
+    unsigned long exceptionCode;
+    unsigned long long exceptionAddress;
+    int accessKind; // 0 = read, 1 = write, 8 = execute
+    unsigned long long accessAddress;
+    bool hasAccessAddress;
+};
+
+static bool beginCrashLogging()
+{
+#ifdef Q_OS_WIN
+    return InterlockedCompareExchange(&g_crashHandlerActive, 1, 0) == 0;
+#else
+    if (g_crashHandlerActive) {
+        return false;
+    }
+    g_crashHandlerActive = 1;
+    return true;
+#endif
+}
+
+// Safe byte-write helper for signal/exception handlers. Retries short writes
+// and EINTR, and never uses buffered stdio or heap memory.
+static void safeWriteN(int fd, const char* str, size_t len)
+{
+    if (!str || len == 0) {
+        return;
+    }
+
+    size_t written = 0;
+#ifdef Q_OS_WIN
+    while (written < len) {
+        int n = _write(fd, str + written, (unsigned int)(len - written));
+        if (n <= 0) {
+            break;
+        }
+        written += (size_t)n;
+    }
+#else
+    while (written < len) {
+        ssize_t n = write(fd, str + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        written += (size_t)n;
+    }
+#endif
+}
+
 static void safeWrite(int fd, const char* str)
 {
-    if (str)
-    {
-        size_t len = strlen(str);
-#ifdef Q_OS_WIN
-        // On Windows, ensure the file descriptor is in binary mode to prevent
-        // text mode conversions (which could cause UTF-16LE encoding issues)
-        // This is safe to call multiple times - it will only change the mode once
-        _setmode(fd, _O_BINARY);
-        
-        // Use _write directly to avoid encoding issues with _get_osfhandle + WriteFile
-        // This ensures single-byte ASCII/UTF-8 output without UTF-16LE conversion
-        [[maybe_unused]] int result = _write(fd, str, (unsigned int)len);
-#else
-        [[maybe_unused]] ssize_t result = write(fd, str, len);
-#endif
+    if (str) {
+        safeWriteN(fd, str, strlen(str));
     }
 }
 
-// Safe function to convert a pointer address to hex string
-// Uses only async-signal-safe operations
-[[maybe_unused]] static void pointerToHex(void* ptr, char* buffer, size_t bufSize)
+static void writeUnsignedDecimal(int fd, unsigned long long value)
 {
-    if (!buffer || bufSize < 19) return; // Need at least "0x" + 16 hex digits + null
-    
-    buffer[0] = '0';
-    buffer[1] = 'x';
-    
-    uintptr_t addr = (uintptr_t)ptr;
-    const char hexDigits[] = "0123456789abcdef";
-    
-    // Write hex digits from most significant to least significant
-    for (int i = 15; i >= 0; i--)
-    {
-        buffer[2 + (15 - i)] = hexDigits[(addr >> (i * 4)) & 0xF];
-    }
-    buffer[18] = '\0';
+    char buffer[24];
+    int pos = (int)sizeof(buffer);
+    do {
+        buffer[--pos] = (char)('0' + (value % 10));
+        value /= 10;
+    } while (value != 0);
+    safeWriteN(fd, buffer + pos, sizeof(buffer) - (size_t)pos);
 }
 
-// Safe function to format timestamp using async-signal-safe operations
-// Format: YYYY-MM-DD HH:MM:SS (in local time)
+static void formatHexDigits(unsigned long long value, char* buffer, size_t bufSize, int minDigits)
+{
+    if (!buffer || bufSize == 0) {
+        return;
+    }
+    if (minDigits < 1) {
+        minDigits = 1;
+    }
+
+    int digits = 1;
+    unsigned long long remaining = value;
+    while (remaining >>= 4) {
+        ++digits;
+    }
+    if (digits < minDigits) {
+        digits = minDigits;
+    }
+    if ((size_t)digits + 1 > bufSize) {
+        digits = (int)bufSize - 1;
+    }
+    if (digits <= 0) {
+        buffer[0] = '\0';
+        return;
+    }
+
+    const char hexDigits[] = "0123456789abcdef";
+    buffer[digits] = '\0';
+    for (int i = digits - 1; i >= 0; --i) {
+        buffer[i] = hexDigits[value & 0xF];
+        value >>= 4;
+    }
+}
+
+static void writeHexValue(int fd, unsigned long long value, int minDigits)
+{
+    char buffer[24];
+    formatHexDigits(value, buffer, sizeof(buffer), minDigits);
+    safeWrite(fd, buffer);
+}
+
+static void writePointerHex(int fd, const void* ptr)
+{
+    safeWrite(fd, "0x");
+    writeHexValue(fd, (unsigned long long)(uintptr_t)ptr, 16);
+}
+
+// Format timestamp: YYYY-MM-DD HH:MM:SS using local time.
 static void formatTimestamp(char* buffer, size_t bufSize)
 {
-    if (!buffer || bufSize < 20) return; // Need "YYYY-MM-DD HH:MM:SS\0"
-    
-    time_t now = time(NULL);
-    struct tm* tm_info;
-    
+    if (!buffer || bufSize < 20) {
+        return;
+    }
+
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+
 #ifdef Q_OS_WIN
-    // On Windows, localtime is not thread-safe but there's no async-signal-safe alternative
-    // We use it anyway as it's the best option available
-    // Using localtime to show local time instead of UTC
-    tm_info = localtime(&now);
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    year = now.wYear;
+    month = now.wMonth;
+    day = now.wDay;
+    hour = now.wHour;
+    minute = now.wMinute;
+    second = now.wSecond;
 #else
-    // On Unix/Linux, localtime_r is async-signal-safe
-    struct tm tm_storage;
-    tm_info = localtime_r(&now, &tm_storage);
-#endif
-    
-    if (!tm_info) {
-        // Fallback: write "Unknown" if time functions fail
+    time_t now = time(NULL);
+    struct tm tmStorage;
+    struct tm* tmInfo = localtime_r(&now, &tmStorage);
+    if (!tmInfo) {
         const char* fallback = "Unknown";
-        size_t len = 7; // strlen("Unknown")
-        for (size_t i = 0; i < len && i < bufSize - 1; i++) {
-            buffer[i] = fallback[i];
+        size_t len = strlen(fallback);
+        if (len >= bufSize) {
+            len = bufSize - 1;
         }
+        memcpy(buffer, fallback, len);
         buffer[len] = '\0';
         return;
     }
-    
-    // Format: YYYY-MM-DD HH:MM:SS
-    // Year
-    int year = 1900 + tm_info->tm_year;
-    buffer[0] = '0' + (year / 1000);
-    buffer[1] = '0' + ((year / 100) % 10);
-    buffer[2] = '0' + ((year / 10) % 10);
-    buffer[3] = '0' + (year % 10);
+    year = 1900 + tmInfo->tm_year;
+    month = tmInfo->tm_mon + 1;
+    day = tmInfo->tm_mday;
+    hour = tmInfo->tm_hour;
+    minute = tmInfo->tm_min;
+    second = tmInfo->tm_sec;
+#endif
+
+    buffer[0] = (char)('0' + (year / 1000) % 10);
+    buffer[1] = (char)('0' + (year / 100) % 10);
+    buffer[2] = (char)('0' + (year / 10) % 10);
+    buffer[3] = (char)('0' + year % 10);
     buffer[4] = '-';
-    
-    // Month
-    int month = tm_info->tm_mon + 1;
-    buffer[5] = '0' + (month / 10);
-    buffer[6] = '0' + (month % 10);
+    buffer[5] = (char)('0' + (month / 10) % 10);
+    buffer[6] = (char)('0' + month % 10);
     buffer[7] = '-';
-    
-    // Day
-    int day = tm_info->tm_mday;
-    buffer[8] = '0' + (day / 10);
-    buffer[9] = '0' + (day % 10);
+    buffer[8] = (char)('0' + (day / 10) % 10);
+    buffer[9] = (char)('0' + day % 10);
     buffer[10] = ' ';
-    
-    // Hour
-    int hour = tm_info->tm_hour;
-    buffer[11] = '0' + (hour / 10);
-    buffer[12] = '0' + (hour % 10);
+    buffer[11] = (char)('0' + (hour / 10) % 10);
+    buffer[12] = (char)('0' + hour % 10);
     buffer[13] = ':';
-    
-    // Minute
-    int min = tm_info->tm_min;
-    buffer[14] = '0' + (min / 10);
-    buffer[15] = '0' + (min % 10);
+    buffer[14] = (char)('0' + (minute / 10) % 10);
+    buffer[15] = (char)('0' + minute % 10);
     buffer[16] = ':';
-    
-    // Second
-    int sec = tm_info->tm_sec;
-    buffer[17] = '0' + (sec / 10);
-    buffer[18] = '0' + (sec % 10);
+    buffer[17] = (char)('0' + (second / 10) % 10);
+    buffer[18] = (char)('0' + second % 10);
     buffer[19] = '\0';
 }
 
-// Safe function to write stack trace using async-signal-safe operations
+// Safe stack trace writer for signal/exception handlers.
 static void writeSafeStackTrace(int fd)
 {
 #ifdef Q_OS_WIN
-    // Windows: Use CaptureStackBackTrace which is safe to call from exception handlers
-    const int maxFrames = 64;
-    void* stack[maxFrames];
-    WORD frames = CaptureStackBackTrace(0, maxFrames, stack, NULL);
-    
+    const WORD frames = CaptureStackBackTrace(0, kMaxCrashStackFrames, g_stackFrames, NULL);
+
     safeWrite(fd, "\nStack Trace:\n");
-    
-    // Initialize symbol handler for this process
-    HANDLE process = GetCurrentProcess();
-    
-    // Configure symbol options for better symbol resolution
-    // SYMOPT_UNDNAME: Undecorate (demangle) symbol names
-    // SYMOPT_DEFERRED_LOADS: Load symbols only when needed
-    // SYMOPT_LOAD_LINES: Load line number information
-    // SYMOPT_FAIL_CRITICAL_ERRORS: Don't display system error message boxes
-    // SYMOPT_NO_PROMPTS: Don't prompt for symbol search paths
-    // SYMOPT_INCLUDE_32BIT_MODULES: Include 32-bit modules in 64-bit process enumeration
-    // SYMOPT_AUTO_PUBLICS: Automatically search public symbols if private symbols not found
-    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | 
-                  SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS |
-                  SYMOPT_INCLUDE_32BIT_MODULES | SYMOPT_AUTO_PUBLICS);
-    
-    // Build comprehensive symbol search path
-    // Include: executable path, executable directory, current directory
-    char exePath[MAX_PATH];
-    char exeDir[MAX_PATH];
-    char currentDir[MAX_PATH];
-    char searchPath[MAX_PATH * 4];
-    searchPath[0] = '\0'; // Initialize to empty string
-    
-    // Get the full executable path
-    DWORD pathLen = GetModuleFileNameA(NULL, exePath, MAX_PATH);
-    if (pathLen > 0 && pathLen < MAX_PATH)
-    {
-        // Copy full executable path to searchPath (includes filename)
-        size_t len = strlen(exePath);
-        if (len < sizeof(searchPath) - 1)
-        {
-            memcpy(searchPath, exePath, len);
-            searchPath[len] = '\0';
-        }
-        
-        // Also get the directory by finding the last backslash
-        char* lastSlash = NULL;
-        for (DWORD i = 0; i < pathLen; i++)
-        {
-            if (exePath[i] == '\\' || exePath[i] == '/')
-            {
-                lastSlash = &exePath[i];
-            }
-        }
-        if (lastSlash)
-        {
-            // Copy directory path to exeDir
-            size_t dirLen = lastSlash - exePath;
-            if (dirLen < MAX_PATH)
-            {
-                memcpy(exeDir, exePath, dirLen);
-                exeDir[dirLen] = '\0';
-                
-                // Append directory to search path
-                size_t currentLen = strlen(searchPath);
-                if (currentLen > 0 && currentLen < sizeof(searchPath) - 2)
-                {
-                    searchPath[currentLen] = ';';
-                    searchPath[currentLen + 1] = '\0';
-                    currentLen++;
-                }
-                size_t remainingSpace = sizeof(searchPath) - currentLen - 1;
-                if (dirLen < remainingSpace)
-                {
-                    memcpy(searchPath + currentLen, exeDir, dirLen);
-                    searchPath[currentLen + dirLen] = '\0';
-                }
-            }
-        }
-    }
-    
-    // Add current directory to search path
-    DWORD cwdLen = GetCurrentDirectoryA(MAX_PATH, currentDir);
-    if (cwdLen > 0 && cwdLen < MAX_PATH)
-    {
-        size_t currentLen = strlen(searchPath);
-        // Add semicolon separator if we already have paths
-        if (currentLen > 0 && currentLen < sizeof(searchPath) - 2)
-        {
-            searchPath[currentLen] = ';';
-            searchPath[currentLen + 1] = '\0';
-            currentLen++;
-        }
-        // Append current directory
-        size_t remainingSpace = sizeof(searchPath) - currentLen - 1;
-        if (cwdLen < remainingSpace)
-        {
-            memcpy(searchPath + currentLen, currentDir, cwdLen);
-            searchPath[currentLen + cwdLen] = '\0';
-        }
-    }
-    
-    // Initialize symbol handler with comprehensive search path
-    // This ensures debug symbols are found whether in PDB files or embedded in executable
-    // TRUE parameter: automatically enumerate and load symbols for all loaded modules
-    // This allows resolving symbols from Qt libraries and other DLLs in the stack trace
-    BOOL symInitResult = SymInitialize(process, searchPath[0] != '\0' ? searchPath : NULL, TRUE);
-    
-    // Write symbol search path for debugging
-    if (symInitResult)
-    {
-        safeWrite(fd, "Symbol search path: ");
-        safeWrite(fd, searchPath[0] != '\0' ? searchPath : "(default)");
-        safeWrite(fd, "\n");
-    }
-    else
-    {
-        safeWrite(fd, "Warning: SymInitialize failed\n");
-    }
-    
-    char buffer[sizeof(SYMBOL_INFO) + MAX_SYM_NAME * sizeof(TCHAR)];
-    PSYMBOL_INFO symbol = (PSYMBOL_INFO)buffer;
-    
-    // Track how many symbols were resolved
-    int resolvedSymbols = 0;
-    
-    for (WORD i = 0; i < frames; i++)
-    {
-        safeWrite(fd, "  [");
-        
-        // Convert frame number to string
-        char frameNum[16];
-        int num = i;
-        int pos = 0;
-        if (num == 0) {
-            frameNum[pos++] = '0';
-        } else {
-            char temp[16];
-            int tempPos = 0;
-            while (num > 0) {
-                temp[tempPos++] = '0' + (num % 10);
-                num /= 10;
-            }
-            // Reverse the digits
-            for (int j = tempPos - 1; j >= 0; j--) {
-                frameNum[pos++] = temp[j];
-            }
-        }
-        frameNum[pos] = '\0';
-        safeWrite(fd, frameNum);
-        safeWrite(fd, "] ");
-        
-        // Try to resolve symbol name
-        DWORD64 address = (DWORD64)(stack[i]);
-        symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-        symbol->MaxNameLen = MAX_SYM_NAME;
-        
-        DWORD64 displacement = 0;
-        if (SymFromAddr(process, address, &displacement, symbol))
-        {
-            // Write function name
-            safeWrite(fd, symbol->Name);
-            safeWrite(fd, " + 0x");
-            
-            // Convert displacement to hex string
-            char dispBuf[32];
-            pointerToHex((void*)displacement, dispBuf, sizeof(dispBuf));
-            // Skip "0x" prefix since we already wrote it
-            safeWrite(fd, dispBuf + 2);
-            
-            resolvedSymbols++;
-        }
-        else
-        {
-            // If symbol resolution fails, just write the address
-            char addrBuf[32];
-            pointerToHex(stack[i], addrBuf, sizeof(addrBuf));
-            safeWrite(fd, addrBuf);
-        }
-        
-        safeWrite(fd, "\n");
-    }
-    
-    // Write diagnostic information about symbol resolution
-    safeWrite(fd, "\nSymbol resolution: ");
-    char resolvedCount[16];
-    char totalCount[16];
-    int rPos = 0, tPos = 0;
-    
-    // Convert resolvedSymbols to string
-    if (resolvedSymbols == 0) {
-        resolvedCount[rPos++] = '0';
-    } else {
-        char temp[16];
-        int tempPos = 0;
-        int num = resolvedSymbols;
-        while (num > 0) {
-            temp[tempPos++] = '0' + (num % 10);
-            num /= 10;
-        }
-        for (int j = tempPos - 1; j >= 0; j--) {
-            resolvedCount[rPos++] = temp[j];
-        }
-    }
-    resolvedCount[rPos] = '\0';
-    
-    // Convert frames to string
     if (frames == 0) {
-        totalCount[tPos++] = '0';
-    } else {
-        char temp[16];
-        int tempPos = 0;
-        int num = frames;
-        while (num > 0) {
-            temp[tempPos++] = '0' + (num % 10);
-            num /= 10;
+        safeWrite(fd, "  (no frames captured)\n");
+        return;
+    }
+
+    // Do not call dbghelp/SymFromAddr here. During heap corruption or stack
+    // exhaustion, dbghelp allocation can fault or deadlock. Report
+    // module+offset pairs instead; they are safe to print and can be resolved
+    // afterward with addr2line or a debugger against the matching executable.
+    for (WORD i = 0; i < frames; ++i) {
+        safeWrite(fd, "  [");
+        writeUnsignedDecimal(fd, i);
+        safeWrite(fd, "] ");
+
+        HMODULE module = NULL;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)g_stackFrames[i], &module) &&
+            module) {
+            DWORD pathLen = GetModuleFileNameA(module, g_modulePath, MAX_PATH);
+            if (pathLen > 0 && pathLen < MAX_PATH) {
+                const char* moduleName = g_modulePath;
+                for (DWORD j = 0; j < pathLen; ++j) {
+                    if (g_modulePath[j] == '\\' || g_modulePath[j] == '/') {
+                        moduleName = &g_modulePath[j + 1];
+                    }
+                }
+                if (moduleName[0] != '\0') {
+                    safeWrite(fd, moduleName);
+                    safeWrite(fd, " + 0x");
+                    uintptr_t offset = (uintptr_t)g_stackFrames[i] - (uintptr_t)module;
+                    writeHexValue(fd, (unsigned long long)offset, 1);
+                    safeWrite(fd, " (");
+                    writePointerHex(fd, g_stackFrames[i]);
+                    safeWrite(fd, ")\n");
+                    continue;
+                }
+            }
         }
-        for (int j = tempPos - 1; j >= 0; j--) {
-            totalCount[tPos++] = temp[j];
-        }
+
+        writePointerHex(fd, g_stackFrames[i]);
+        safeWrite(fd, "\n");
     }
-    totalCount[tPos] = '\0';
-    
-    safeWrite(fd, resolvedCount);
-    safeWrite(fd, " of ");
-    safeWrite(fd, totalCount);
-    safeWrite(fd, " frames resolved\n");
-    
-    // Add note if few symbols were resolved
-    if (resolvedSymbols == 0 && frames > 0)
-    {
-        safeWrite(fd, "Note: No symbols resolved. This usually means:\n");
-        safeWrite(fd, "  - Debug symbols are missing or not embedded in executable\n");
-        safeWrite(fd, "  - Executable was built without debug information\n");
-    }
-    else if (resolvedSymbols > 0 && resolvedSymbols < frames / 2)
-    {
-        safeWrite(fd, "Note: Few symbols resolved. Check if debug symbols exist alongside executable.\n");
-    }
-    
-    SymCleanup(process);
 #else
-    // Unix/Linux/macOS: Use backtrace and backtrace_symbols_fd
-    // backtrace_symbols_fd is async-signal-safe and writes directly to fd
-    const int maxFrames = 64;
-    void* buffer[maxFrames];
-    int frames = backtrace(buffer, maxFrames);
-    
+    const int frames = backtrace(g_stackFrames, kMaxCrashStackFrames);
     safeWrite(fd, "\nStack Trace:\n");
-    
-    // backtrace_symbols_fd writes the symbols directly to the file descriptor
-    // This is async-signal-safe according to POSIX
-    backtrace_symbols_fd(buffer, frames, fd);
+    if (frames <= 0) {
+        safeWrite(fd, "  (no frames captured)\n");
+        return;
+    }
+    backtrace_symbols_fd(g_stackFrames, frames, fd);
 #endif
 }
 
-// Safe crash log function that only uses async-signal-safe operations
-static void writeSafeCrashLog(const char* reason)
+// Safe crash log function using only async-signal-safe operations.
+static void writeSafeCrashLog(const char* reason, const CrashExtraInfo* extra)
 {
-    // Get timestamp
+    if (!reason) {
+        reason = "Unknown";
+    }
+
     char timestamp[32];
     formatTimestamp(timestamp, sizeof(timestamp));
-    
-    // Write to stderr first (this is most important)
+
+    // Write to stderr first: this is the most important path and does not
+    // depend on the crash log file being creatable.
     safeWrite(2, "\n=== CRASH DETECTED ===\n");
     safeWrite(2, "Timestamp: ");
     safeWrite(2, timestamp);
     safeWrite(2, "\nReason: ");
     safeWrite(2, reason);
-    safeWrite(2, "\nApplication: Usagi-dono\nVersion: 1.0.0\n");
+    safeWrite(2, "\n");
+    if (extra && extra->hasException) {
+        safeWrite(2, "Exception Code: 0x");
+        writeHexValue(2, extra->exceptionCode, 8);
+        safeWrite(2, "\nException Address: ");
+        writePointerHex(2, (const void*)(uintptr_t)extra->exceptionAddress);
+        safeWrite(2, "\n");
+    }
+    safeWrite(2, "Application: Usagi-dono\nVersion: 1.0.0\n");
     safeWrite(2, "======================\n\n");
-    
-    // Try to write to a file as well
-    // Use a simple fixed filename to avoid complex path operations
+
+    const char* logPath = "crash.log";
 #ifdef Q_OS_WIN
-    const char* logPath = "crash.log";
-    // Use _open with _O_BINARY flag to avoid text encoding conversions
     int fd = _open(logPath, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
-    if (fd >= 0)
-    {
-        safeWrite(fd, "=== CRASH LOG ===\n\nCrash Reason: ");
-        safeWrite(fd, reason);
-        safeWrite(fd, "\n\nApplication: Usagi-dono\nVersion: 1.0.0\nTimestamp: ");
-        safeWrite(fd, timestamp);
-        safeWrite(fd, "\n\n");
-        
-        // Write pre-formatted system information
-        if (g_systemInfoInitialized && g_systemInfoBuffer[0] != '\0')
-        {
-            safeWrite(fd, g_systemInfoBuffer);
-            safeWrite(fd, "\n");
-        }
-        
-        // Add stack trace
-        writeSafeStackTrace(fd);
-        
-        safeWrite(fd, "\n=== END OF CRASH LOG ===\n");
-        _close(fd);
-        
-        safeWrite(2, "Crash log saved to: crash.log\n");
-    }
 #else
-    const char* logPath = "crash.log";
     int fd = open(logPath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
-    if (fd >= 0)
-    {
-        safeWrite(fd, "=== CRASH LOG ===\n\nCrash Reason: ");
-        safeWrite(fd, reason);
-        safeWrite(fd, "\n\nApplication: Usagi-dono\nVersion: 1.0.0\nTimestamp: ");
-        safeWrite(fd, timestamp);
-        safeWrite(fd, "\n\n");
-        
-        // Write pre-formatted system information
-        if (g_systemInfoInitialized && g_systemInfoBuffer[0] != '\0')
-        {
-            safeWrite(fd, g_systemInfoBuffer);
+#endif
+    if (fd < 0) {
+        safeWrite(2, "Failed to open crash.log\n");
+        return;
+    }
+
+    safeWrite(fd, "=== CRASH LOG ===\n\n");
+    safeWrite(fd, "Crash Reason: ");
+    safeWrite(fd, reason);
+    safeWrite(fd, "\n");
+    if (extra && extra->hasException) {
+        safeWrite(fd, "Exception Code: 0x");
+        writeHexValue(fd, extra->exceptionCode, 8);
+        safeWrite(fd, "\nException Address: ");
+        writePointerHex(fd, (const void*)(uintptr_t)extra->exceptionAddress);
+        safeWrite(fd, "\n");
+        if (extra->hasAccessAddress) {
+            safeWrite(fd, "Faulting Access: ");
+            if (extra->accessKind == 0) {
+                safeWrite(fd, "read");
+            } else if (extra->accessKind == 1) {
+                safeWrite(fd, "write");
+            } else if (extra->accessKind == 8) {
+                safeWrite(fd, "execute");
+            } else {
+                safeWrite(fd, "unknown");
+            }
+            safeWrite(fd, " at ");
+            writePointerHex(fd, (const void*)(uintptr_t)extra->accessAddress);
             safeWrite(fd, "\n");
         }
-        
-        // Add stack trace
-        writeSafeStackTrace(fd);
-        
-        safeWrite(fd, "\n=== END OF CRASH LOG ===\n");
-        close(fd);
-        
-        safeWrite(2, "Crash log saved to: crash.log\n");
     }
+    safeWrite(fd, "Application: Usagi-dono\nVersion: 1.0.0\nTimestamp: ");
+    safeWrite(fd, timestamp);
+    safeWrite(fd, "\n");
+#ifdef Q_OS_WIN
+    safeWrite(fd, "Process ID: ");
+    writeUnsignedDecimal(fd, (unsigned long long)GetCurrentProcessId());
+    safeWrite(fd, "\nThread ID: ");
+    writeUnsignedDecimal(fd, (unsigned long long)GetCurrentThreadId());
+    safeWrite(fd, "\n");
+#else
+    safeWrite(fd, "Process ID: ");
+    writeUnsignedDecimal(fd, (unsigned long long)getpid());
+    safeWrite(fd, "\n");
 #endif
+    safeWrite(fd, "\n");
+
+    // Write pre-formatted system information.
+    if (g_systemInfoInitialized && g_systemInfoBuffer[0] != '\0') {
+        safeWrite(fd, g_systemInfoBuffer);
+        safeWrite(fd, "\n");
+    }
+
+    writeSafeStackTrace(fd);
+
+    safeWrite(fd, "\n=== END OF CRASH LOG ===\n");
+#ifdef Q_OS_WIN
+    _close(fd);
+#else
+    close(fd);
+#endif
+    safeWrite(2, "Crash log saved to: crash.log\n");
 }
 
-// Signal handler function - MUST be async-signal-safe
+// Signal handler function - MUST be async-signal-safe.
 static void signalHandler(int signal)
 {
+    if (!beginCrashLogging()) {
+        safeWrite(2, "\nReentrant crash detected while writing crash log; terminating.\n");
+#ifdef Q_OS_WIN
+        TerminateProcess(GetCurrentProcess(), 3);
+#else
+        _exit(128 + signal);
+#endif
+        return;
+    }
+
     const char* reason;
     switch(signal)
     {
@@ -503,24 +432,37 @@ static void signalHandler(int signal)
             reason = "Unknown Signal";
             break;
     }
-    
-    // Use only async-signal-safe functions
-    writeSafeCrashLog(reason);
-    
-    // Restore default handler and re-raise signal
+
+    writeSafeCrashLog(reason, nullptr);
+
+    // Restore default handler and re-raise signal.
     std::signal(signal, SIG_DFL);
     std::raise(signal);
 }
 
 #ifdef Q_OS_WIN
-// Windows exception handler - should also be kept simple and safe
+// Windows exception handler - keeps diagnostics minimal and safe.
 static LONG WINAPI windowsExceptionHandler(EXCEPTION_POINTERS* exceptionInfo)
 {
+    if (!beginCrashLogging()) {
+        safeWrite(2, "\nReentrant crash detected while writing crash log; terminating.\n");
+        TerminateProcess(GetCurrentProcess(), 3);
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
+    const EXCEPTION_RECORD* record = exceptionInfo ? exceptionInfo->ExceptionRecord : NULL;
+    const DWORD code = record ? record->ExceptionCode : 0;
     const char* reason;
-    switch(exceptionInfo->ExceptionRecord->ExceptionCode)
+    switch(code)
     {
         case EXCEPTION_ACCESS_VIOLATION:
             reason = "Access Violation";
+            break;
+        case 0xC0000374UL: // STATUS_HEAP_CORRUPTION
+            reason = "Heap Corruption";
+            break;
+        case 0xC0000409UL: // STATUS_STACK_BUFFER_OVERRUN / fast fail
+            reason = "Stack Buffer Overrun / Fast Fail";
             break;
         case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
             reason = "Array Bounds Exceeded";
@@ -583,10 +525,20 @@ static LONG WINAPI windowsExceptionHandler(EXCEPTION_POINTERS* exceptionInfo)
             reason = "Unknown Exception";
             break;
     }
-    
-    // Use safe crash logging
-    writeSafeCrashLog(reason);
-    
+
+    CrashExtraInfo extra = {};
+    if (record) {
+        extra.hasException = true;
+        extra.exceptionCode = (unsigned long)record->ExceptionCode;
+        extra.exceptionAddress = (unsigned long long)(uintptr_t)record->ExceptionAddress;
+        if (code == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
+            extra.accessKind = (int)record->ExceptionInformation[0];
+            extra.accessAddress = (unsigned long long)record->ExceptionInformation[1];
+            extra.hasAccessAddress = true;
+        }
+    }
+
+    writeSafeCrashLog(reason, &extra);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 #endif
@@ -687,25 +639,32 @@ void CrashLog::install()
     // which might indirectly cause output (though it currently doesn't).
     _setmode(_fileno(stderr), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
+
+    // Reserve stack space on the current (UI/main) thread so the unhandled
+    // exception handler can still run after a stack overflow instead of
+    // faulting inside the handler itself.
+    ULONG stackGuarantee = 128 * 1024;
+    SetThreadStackGuarantee(&stackGuarantee);
 #endif
-    
+
     // Initialize system info buffers for async-signal-safe crash logging
     initSystemInfoBuffers();
     
+#ifdef Q_OS_WIN
+    // On Windows, let memory and hardware faults reach the unhandled
+    // exception filter. The CRT's SIGSEGV translation loses the exception
+    // code and faulting address, whereas the filter can include them. Keep a
+    // signal handler for CRT abort() only.
+    std::signal(SIGABRT, signalHandler);
+    SetUnhandledExceptionFilter(windowsExceptionHandler);
+#else
     // Install signal handlers
     std::signal(SIGSEGV, signalHandler);
     std::signal(SIGABRT, signalHandler);
     std::signal(SIGFPE, signalHandler);
     std::signal(SIGILL, signalHandler);
-    
-#ifndef Q_OS_WIN
     std::signal(SIGBUS, signalHandler);
     std::signal(SIGTRAP, signalHandler);
-#endif
-
-#ifdef Q_OS_WIN
-    // Install Windows exception handler
-    SetUnhandledExceptionFilter(windowsExceptionHandler);
 #endif
 
     logMessage("Crash log handler installed successfully");
