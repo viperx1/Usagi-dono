@@ -3667,6 +3667,45 @@ void AniDBApi::UpdateLocalFileBindingStatus(QString localPath, int bindingStatus
 	}
 }
 
+void AniDBApi::batchUpdateLocalFileBindingStatus(const QStringList& localPaths, int bindingStatus)
+{
+	if (localPaths.isEmpty()) {
+		return;
+	}
+	if (!db.isValid() || !db.isOpen()) {
+		LOG("Database not available, cannot batch update local file binding status");
+		return;
+	}
+
+	const bool useTransaction = db.transaction();
+	if (!useTransaction) {
+		LOG("Failed to begin transaction for batch binding status update: " + db.lastError().text());
+	}
+
+	int updatedCount = 0;
+	QSqlQuery query(db);
+	query.prepare("UPDATE `local_files` SET `binding_status` = ? WHERE `path` = ?");
+	for (const QString& localPath : localPaths) {
+		query.bindValue(0, bindingStatus);
+		query.bindValue(1, localPath);
+		if (query.exec()) {
+			updatedCount += query.numRowsAffected();
+		} else {
+			LOG("Failed to update local_files binding_status: " + query.lastError().text());
+		}
+	}
+
+	if (useTransaction) {
+		if (!db.commit()) {
+			LOG("Failed to commit batch binding status update: " + db.lastError().text());
+			db.rollback();
+		}
+	}
+
+	LOG(QString("Batch updated local_files binding_status for %1 path(s) to binding_status=%2 (rows affected=%3)")
+		.arg(localPaths.size()).arg(bindingStatus).arg(updatedCount));
+}
+
 void AniDBApi::updateLocalFileHash(QString localPath, QString ed2kHash, int status)
 {
 	// Check if database is valid and open before using it

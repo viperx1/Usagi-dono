@@ -9,6 +9,7 @@
 #include <QScrollBar>
 #include <QHeaderView>
 #include <QSet>
+#include <QAbstractItemModel>
 #include <algorithm>
 
 UnknownFilesManager::UnknownFilesManager(AniDBApi *api, HasherCoordinator *hasherCoord, QObject *parent)
@@ -444,20 +445,40 @@ void UnknownFilesManager::removeFileRows(const QList<int>& rows)
     // Save scroll position before removing rows.
     const int scrollPos = m_tableWidget->verticalScrollBar()->value();
 
+    const bool updatesWereEnabled = m_tableWidget->updatesEnabled();
+    m_tableWidget->setUpdatesEnabled(false);
+
+    // Remove cell widgets explicitly and hide them immediately so no stale
+    // row widgets remain visible while the model rows are being removed.
     for (int row : uniqueRows) {
-        // Disconnect all button signals for this row.
-        QWidget *cellWidget = m_tableWidget->cellWidget(row, 3);
-        if (cellWidget) {
-            const QList<QPushButton*> buttons = cellWidget->findChildren<QPushButton*>();
-            for (QPushButton* btn : buttons) {
-                disconnect(btn, nullptr, this, nullptr);
+        for (int col = 0; col < m_tableWidget->columnCount(); ++col) {
+            if (m_tableWidget->cellWidget(row, col)) {
+                m_tableWidget->removeCellWidget(row, col);
             }
         }
     }
 
-    // Remove from highest row to lowest so remaining row indices stay valid.
-    for (auto it = uniqueRows.crbegin(); it != uniqueRows.crend(); ++it) {
-        m_tableWidget->removeRow(*it);
+    // Remove contiguous ranges from highest to lowest in a single model call
+    // per range. Calling removeRow() once per row is O(n^2) for large
+    // multi-row selections and blocks the UI thread for many seconds.
+    QList<QPair<int, int>> ranges;  // (start row, count), ascending
+    int rangeStart = uniqueRows.first();
+    int rangeEnd = rangeStart;
+    for (int i = 1; i < uniqueRows.size(); ++i) {
+        const int row = uniqueRows.at(i);
+        if (row == rangeEnd + 1) {
+            rangeEnd = row;
+        } else {
+            ranges.append(qMakePair(rangeStart, rangeEnd - rangeStart + 1));
+            rangeStart = row;
+            rangeEnd = row;
+        }
+    }
+    ranges.append(qMakePair(rangeStart, rangeEnd - rangeStart + 1));
+
+    QAbstractItemModel *model = m_tableWidget->model();
+    for (auto it = ranges.crbegin(); it != ranges.crend(); ++it) {
+        model->removeRows(it->first, it->second);
     }
 
     // Compact the row-indexed data map once after all removals.
@@ -469,6 +490,10 @@ void UnknownFilesManager::removeFileRows(const QList<int>& rows)
         }
     }
     m_filesData = newMap;
+
+    if (updatesWereEnabled) {
+        m_tableWidget->setUpdatesEnabled(true);
+    }
 
     m_tableWidget->verticalScrollBar()->setValue(scrollPos);
 
@@ -491,12 +516,22 @@ void UnknownFilesManager::onNotAnimeClicked(int row)
         files.append(m_filesData.value(targetRow));
     }
 
+    QStringList filepaths;
+    filepaths.reserve(files.size());
     for (const LocalFileInfo &fileInfo : files) {
-        LOG(QString("Marking file as not anime: %1").arg(fileInfo.filename()));
-        // Mark the file in local_files as not anime (binding_status 2)
-        if (m_api) {
-            m_api->UpdateLocalFileBindingStatus(fileInfo.filepath(), 2);
-        }
+        filepaths.append(fileInfo.filepath());
+    }
+
+    if (files.size() == 1) {
+        LOG(QString("Marking file as not anime: %1").arg(files.first().filename()));
+    } else {
+        LOG(QString("Marking %1 files as not anime").arg(files.size()));
+    }
+
+    // Mark the files in local_files as not anime (binding_status 2) in one
+    // transaction instead of one autocommit UPDATE per file.
+    if (m_api) {
+        m_api->batchUpdateLocalFileBindingStatus(filepaths, 2);
     }
 
     removeFileRows(rows);
@@ -572,8 +607,8 @@ void UnknownFilesManager::onDeleteClicked(int row)
     const bool multiple = files.size() > 1;
 
     LOG(QString("Delete button clicked for %1 file(s)").arg(files.size()));
-    for (const LocalFileInfo &fileInfo : files) {
-        LOG(QString("Delete button clicked for file: %1").arg(fileInfo.filename()));
+    if (!multiple) {
+        LOG(QString("Delete button clicked for file: %1").arg(files.first().filename()));
     }
 
     QString questionText;
@@ -615,6 +650,7 @@ void UnknownFilesManager::onDeleteClicked(int row)
 
     QList<int> rowsToRemove;
     QStringList deletedNames;
+    QStringList deletedPaths;
     QStringList missingNames;
     QStringList failedErrors;
 
@@ -632,13 +668,10 @@ void UnknownFilesManager::onDeleteClicked(int row)
         }
 
         if (file.remove()) {
-            LOG(QString("Successfully deleted file: %1").arg(fileInfo.filepath()));
-
-            // Update database to mark file as deleted
-            if (m_api) {
-                m_api->UpdateLocalFileStatus(fileInfo.filepath(), 4); // 4 = deleted
+            if (!multiple) {
+                LOG(QString("Successfully deleted file: %1").arg(fileInfo.filepath()));
             }
-
+            deletedPaths.append(fileInfo.filepath());
             deletedNames.append(fileInfo.filename());
             rowsToRemove.append(targetRow);
         } else {
@@ -646,6 +679,12 @@ void UnknownFilesManager::onDeleteClicked(int row)
             failedErrors.append(QString("%1\n\nError: %2")
                                     .arg(fileInfo.filepath(), file.errorString()));
         }
+    }
+
+    // Update database to mark deleted files as deleted (status 4) in one
+    // transaction rather than one autocommit UPDATE per file.
+    if (m_api && !deletedPaths.isEmpty()) {
+        m_api->batchUpdateLocalFileStatus(deletedPaths, 4);
     }
 
     removeFileRows(rowsToRemove);

@@ -388,6 +388,7 @@ public:
 	void UpdateLocalFileStatus(QString localPath, int status);
 	void batchUpdateLocalFileStatus(const QStringList& localPaths, int status);
 	void UpdateLocalFileBindingStatus(QString localPath, int bindingStatus);
+	void batchUpdateLocalFileBindingStatus(const QStringList& localPaths, int bindingStatus);
 	void updateLocalFileHash(QString localPath, QString ed2kHash, int status);
 	void batchUpdateLocalFileHashes(const QList<QPair<QString, QString>>& pathHashPairs, int status);
 	void batchUpdateLocalFileHashesWithSizes(const QList<QPair<QString, QString>>& pathHashPairs,
