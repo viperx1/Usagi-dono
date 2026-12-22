@@ -365,6 +365,10 @@ private:
     
     // Load episode data for a card
     void loadEpisodesForCard(AnimeCard *card, int aid);
+
+    // Query current non-deleted mylist episode entries, refresh the card
+    // creation cache for this anime, and return the fresh entries.
+    QList<EpisodeCacheEntry> queryAndCacheEpisodesForAnime(int aid);
     
     // Load episode data for a card from cache (no SQL queries)
     void loadEpisodesForCardFromCache(AnimeCard *card, int aid, const QList<EpisodeCacheEntry>& episodes);

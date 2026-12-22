@@ -1359,23 +1359,22 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 		emit notifyMylistAdd(Tag, 310);
 	}
 	else if(ReplyID == "311"){ // 311 MYLIST ENTRY EDITED
-		// Parse lid from response message
-		QStringList token2 = Message.split("\n");
-		token2.pop_front(); // Remove the status line
-		QString lid = token2.first().trimmed();
-		
+		// 311 response body is the edited-entry count (usually "1"), not the
+		// local mylist lid. Resolve the lid from the command's size+ed2k below.
+		QString lid;
+
 		// Get the original MYLISTADD command from packets table
 		QString q = QString("SELECT `str` FROM `packets` WHERE `tag` = %1").arg(Tag);
 		QSqlQuery query(db);
 		if(query.exec(q) && query.next())
 		{
 			QString mylistAddCmd = query.value(0).toString();
-			
+
 			// Parse parameters from the MYLISTADD command
 			// Format: MYLISTADD size=X&ed2k=Y&viewed=Z&state=W&storage=S
 			QStringList params = mylistAddCmd.split("&");
 			QString size, ed2k, viewed = "0", state = "0", storage = "";
-			
+
 			for(const QString& param : std::as_const(params))
 			{
 				if(param.contains("size="))
@@ -1389,7 +1388,7 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 				else if(param.contains("storage="))
 					storage = param.mid(param.indexOf("storage=") + 8).split("&").first();
 			}
-			
+
 			// Look up file info (fid, eid, aid, gid) from file table using size and ed2k
 			QString fid, eid, aid, gid;
 			q = QString("SELECT `fid`, `eid`, `aid`, `gid` FROM `file` WHERE `size` = '%1' AND `ed2k` = '%2'")
@@ -1401,32 +1400,52 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 				eid = fileQuery.value(1).toString();
 				aid = fileQuery.value(2).toString();
 				gid = fileQuery.value(3).toString();
-				
-				// Update mylist table, preserving local_file and playback data if they exist
-				q = QString("INSERT OR REPLACE INTO `mylist` "
-					"(`lid`, `fid`, `eid`, `aid`, `gid`, `state`, `viewed`, `storage`, `local_file`, `playback_position`, `playback_duration`, `last_played`) "
-					"VALUES (%1, %2, %3, %4, %5, %6, %7, '%8', "
-					"(SELECT `local_file` FROM `mylist` WHERE `lid` = %1), "
-					"COALESCE((SELECT `playback_position` FROM `mylist` WHERE `lid` = %1), 0), "
-					"COALESCE((SELECT `playback_duration` FROM `mylist` WHERE `lid` = %1), 0), "
-					"COALESCE((SELECT `last_played` FROM `mylist` WHERE `lid` = %1), 0))")
-					.arg(lid)
-					.arg(fid.isEmpty() ? "0" : fid)
-					.arg(eid.isEmpty() ? "0" : eid)
-					.arg(aid.isEmpty() ? "0" : aid)
-					.arg(gid.isEmpty() ? "0" : gid)
-					.arg(state)
-					.arg(viewed)
-					.arg(QString(storage).replace("'", "''"));
-				
-				QSqlQuery insertQuery(db);
-				if(!insertQuery.exec(q))
+
+				// Resolve the local mylist row for the edited file. Prefer a
+				// row already in the requested state, then the newest lid, so
+				// stale deleted duplicates cannot capture the update.
+				QSqlQuery editLidQuery(db);
+				editLidQuery.prepare("SELECT m.lid FROM `mylist` m "
+				                     "INNER JOIN `file` f ON m.fid = f.fid "
+				                     "WHERE f.size = ? AND f.ed2k = ? "
+				                     "ORDER BY (m.state = ?) DESC, m.lid DESC LIMIT 1");
+				editLidQuery.addBindValue(size.toLongLong());
+				editLidQuery.addBindValue(ed2k);
+				editLidQuery.addBindValue(state.toInt());
+				if(editLidQuery.exec() && editLidQuery.next())
 				{
-					LOG("Failed to update mylist entry: " + insertQuery.lastError().text());
+					lid = editLidQuery.value(0).toString();
+
+					// Update mylist table, preserving local_file and playback data if they exist
+					q = QString("INSERT OR REPLACE INTO `mylist` "
+						"(`lid`, `fid`, `eid`, `aid`, `gid`, `state`, `viewed`, `storage`, `local_file`, `playback_position`, `playback_duration`, `last_played`) "
+						"VALUES (%1, %2, %3, %4, %5, %6, %7, '%8', "
+						"(SELECT `local_file` FROM `mylist` WHERE `lid` = %1), "
+						"COALESCE((SELECT `playback_position` FROM `mylist` WHERE `lid` = %1), 0), "
+						"COALESCE((SELECT `playback_duration` FROM `mylist` WHERE `lid` = %1), 0), "
+						"COALESCE((SELECT `last_played` FROM `mylist` WHERE `lid` = %1), 0))")
+						.arg(lid)
+						.arg(fid.isEmpty() ? "0" : fid)
+						.arg(eid.isEmpty() ? "0" : eid)
+						.arg(aid.isEmpty() ? "0" : aid)
+						.arg(gid.isEmpty() ? "0" : gid)
+						.arg(state)
+						.arg(viewed)
+						.arg(QString(storage).replace("'", "''"));
+
+					QSqlQuery insertQuery(db);
+					if(!insertQuery.exec(q))
+					{
+						LOG("Failed to update mylist entry: " + insertQuery.lastError().text());
+					}
+					else
+					{
+						LOG(QString("Successfully updated mylist entry - lid=%1, fid=%2").arg(lid).arg(fid));
+					}
 				}
 				else
 				{
-					LOG(QString("Successfully updated mylist entry - lid=%1, fid=%2").arg(lid).arg(fid));
+					LOG(QString("Could not resolve mylist lid for 311 edit: size=%1 ed2k=%2").arg(size, ed2k));
 				}
 			}
 			else
@@ -1434,8 +1453,8 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 				LOG("Could not find file info for size=" + size + " ed2k=" + ed2k);
 			}
 		}
-		
-		emit notifyMylistAdd(Tag, 311);
+
+emit notifyMylistAdd(Tag, 311);
 	}
 	else if(ReplyID == "312"){ // 312 NO SUCH MYLIST ENTRY
 		Logger::log("[AniDB Response] 312 NO SUCH MYLIST ENTRY - Tag: " + Tag, __FILE__, __LINE__);

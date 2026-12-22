@@ -7,6 +7,9 @@
 #include <QSqlQuery>
 #include <QSqlError>
 #include <QSignalSpy>
+#include <QTreeWidget>
+#include <QTemporaryDir>
+#include <QFile>
 
 
 // Global adbapi used by MyListCardManager
@@ -33,6 +36,7 @@ private slots:
     // Test cases
     void testCardCreation();
     void testStandaloneCardSignals();
+    void testStaleDeletedEpisodesHiddenAndCacheRefreshed();
     void testCardCaching();
     void testIndividualUpdate();
     void testBatchUpdates();
@@ -139,7 +143,9 @@ void TestMyListCardManager::createTestDatabase()
            "tag_id_list TEXT, "
            "tag_weight_list TEXT, "
            "hidden INTEGER DEFAULT 0, "
-           "is_18_restricted INTEGER DEFAULT 0)");
+           "is_18_restricted INTEGER DEFAULT 0, "
+           "relaidlist TEXT, "
+           "relaidtype TEXT)");
     
     // Create episode table
     q.exec("CREATE TABLE episode ("
@@ -153,7 +159,9 @@ void TestMyListCardManager::createTestDatabase()
            "fid INTEGER PRIMARY KEY, "
            "filename TEXT, "
            "resolution TEXT, "
-           "quality TEXT)");
+           "quality TEXT, "
+           "state INTEGER DEFAULT 0, "
+           "airdate INTEGER DEFAULT 0)");
     
     // Create group table
     q.exec("CREATE TABLE `group` ("
@@ -171,7 +179,12 @@ void TestMyListCardManager::createTestDatabase()
            "viewed INTEGER, "
            "storage TEXT, "
            "local_file INTEGER, "
-           "last_played INTEGER)");
+           "last_played INTEGER, "
+           "local_watched INTEGER DEFAULT 0)");
+
+    q.exec("CREATE TABLE watched_episodes ("
+           "eid INTEGER PRIMARY KEY, "
+           "watched_at INTEGER)");
     
     // Create anime_titles table
     q.exec("CREATE TABLE anime_titles ("
@@ -279,6 +292,71 @@ void TestMyListCardManager::testStandaloneCardSignals()
     QCOMPARE(unlockAnimeSpy.count(), 1);
     QCOMPARE(lockEpisodeSpy.count(), 1);
     QCOMPARE(unlockEpisodeSpy.count(), 1);
+}
+
+void TestMyListCardManager::testStaleDeletedEpisodesHiddenAndCacheRefreshed()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString oldPath = tempDir.filePath("old.mkv");
+    const QString newPath1 = tempDir.filePath("new1.mkv");
+    const QString newPath2 = tempDir.filePath("new2.mkv");
+    for (const QString &path : {oldPath, newPath1, newPath2}) {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("x");
+    }
+
+    insertTestAnime(9001, "Psyren");
+    insertTestEpisode(9001, 917912, "Those Gathered", "05");
+
+    QSqlQuery q(db);
+    q.exec("INSERT INTO file (fid, filename, resolution, quality, state, airdate) "
+           "VALUES (101, 'old.mkv', '1920x1080', 'very high', 4097, 0)");
+    q.exec("INSERT INTO file (fid, filename, resolution, quality, state, airdate) "
+           "VALUES (102, 'new1.mkv', '1920x1080', 'very high', 1, 0)");
+    q.exec("INSERT INTO file (fid, filename, resolution, quality, state, airdate) "
+           "VALUES (103, 'new2.mkv', '1920x1080', 'very high', 4097, 0)");
+    q.prepare("INSERT INTO local_files (id, path) VALUES (?, ?)");
+    for (const auto &item : QList<QPair<int, QString>>{{1, oldPath}, {2, newPath1}, {3, newPath2}}) {
+        q.addBindValue(item.first);
+        q.addBindValue(item.second);
+        q.exec();
+    }
+
+    // Initial state: one active file.
+    q.exec("INSERT INTO mylist (lid, aid, eid, fid, gid, state, viewed, storage, local_file) "
+           "VALUES (9010, 9001, 917912, 101, 1, 1, 0, '', 1)");
+
+    QList<int> aids{9001};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+    QVERIFY(manager->createCard(9001) != nullptr);
+
+    // File 10 is deleted and replaced by two active duplicate files, and a
+    // stale state=3 row still links to a local file path.
+    q.exec("UPDATE mylist SET state = 3, local_file = NULL WHERE lid = 9010");
+    q.exec("INSERT INTO mylist (lid, aid, eid, fid, gid, state, viewed, storage, local_file) "
+           "VALUES (9020, 9001, 917912, 102, 1, 1, 0, '', 2)");
+    q.exec("INSERT INTO mylist (lid, aid, eid, fid, gid, state, viewed, storage, local_file) "
+           "VALUES (9021, 9001, 917912, 103, 1, 1, 0, '', 3)");
+
+    // Deletion path refreshes affected cards by lid; this must refresh the
+    // shared cache consumed by standalone deletion-tab cards.
+    QSet<int> lids{9010};
+    manager->refreshCardsForLids(lids);
+
+    AnimeCard *standalone = manager->createStandaloneCard(9001, container);
+    QVERIFY(standalone != nullptr);
+    QTreeWidget *tree = standalone->findChild<QTreeWidget*>();
+    QVERIFY(tree != nullptr);
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    QTreeWidgetItem *episodeItem = tree->topLevelItem(0);
+    QVERIFY(episodeItem != nullptr);
+    QCOMPARE(episodeItem->childCount(), 2);
+    QCOMPARE(episodeItem->text(1), QString::fromUtf8("\xE2\x96\xB6"));  // playable, not missing X
+    QVERIFY(episodeItem->text(2).contains("2 files"));
+    QVERIFY(!episodeItem->text(2).contains("Deleted"));
 }
 
 void TestMyListCardManager::testCardCaching()

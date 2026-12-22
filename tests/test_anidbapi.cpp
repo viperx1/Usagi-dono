@@ -829,8 +829,9 @@ void TestAniDBApiCommands::testMylistEditResponseUpdatesDatabase()
     QVERIFY(mylistAddCmd.contains("MYLISTADD"));
     QVERIFY(mylistAddCmd.contains("&edit=1"));
     
-    // Step 4: Simulate receiving a 311 MYLIST ENTRY EDITED response
-    QString response = QString("%1 311 MYLIST ENTRY EDITED\n%2").arg(tag).arg(lid);
+    // Step 4: Simulate receiving a 311 MYLIST ENTRY EDITED response.
+    // Real AniDB responses contain the edited-entry count, not the lid.
+    QString response = QString("%1 311 MYLIST ENTRY EDITED\n1").arg(tag);
     
     // Parse the response (this will trigger the database update logic)
     api->ParseMessage(response, "", "");

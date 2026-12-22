@@ -969,6 +969,9 @@ void MyListCardManager::refreshCardsForLids(const QSet<int>& lids)
     
     // Refresh only the affected cards
     for (int aid : aidsToRefresh) {
+        // Refresh cached episode data so recreated tracked cards and
+        // standalone deletion-tab cards don't keep stale/deleted files.
+        queryAndCacheEpisodesForAnime(aid);
         if (m_cards.contains(aid)) {
             // Remove the old card
             AnimeCard* oldCard = m_cards.take(aid);
@@ -1745,19 +1748,16 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     emit cardNeedsSorting(aid);
 }
 
-void MyListCardManager::loadEpisodesForCard(AnimeCard *card, int aid)
+QList<MyListCardManager::EpisodeCacheEntry> MyListCardManager::queryAndCacheEpisodesForAnime(int aid)
 {
-    // Query episode data directly from the database
-    // This is used by updateCardFromDatabase() to reload episodes after metadata updates
-    
+    QList<EpisodeCacheEntry> episodes;
+
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isOpen()) {
-        LOG(QString("[MyListCardManager] Database not open in loadEpisodesForCard for aid=%1").arg(aid));
-        return;
+        LOG(QString("[MyListCardManager] Database not open in queryAndCacheEpisodesForAnime for aid=%1").arg(aid));
+        return episodes;
     }
-    
-    QList<EpisodeCacheEntry> episodes;
-    
+
     QSqlQuery q(db);
     q.prepare("SELECT m.lid, m.eid, m.fid, m.state, m.viewed, m.storage, "
               "e.name as episode_name, e.epno, "
@@ -1767,50 +1767,68 @@ void MyListCardManager::loadEpisodesForCard(AnimeCard *card, int aid)
               "g.name as group_name, "
               "m.local_watched, "
               "CASE WHEN we.eid IS NOT NULL THEN 1 ELSE 0 END as episode_watched, "
-              "f.state as file_state "
+              "f.state as file_state, "
+              "f.airdate "
               "FROM mylist m "
               "LEFT JOIN episode e ON m.eid = e.eid "
               "LEFT JOIN file f ON m.fid = f.fid "
               "LEFT JOIN local_files lf ON m.local_file = lf.id "
               "LEFT JOIN `group` g ON m.gid = g.gid "
               "LEFT JOIN watched_episodes we ON m.eid = we.eid "
-              "WHERE m.aid = ? "
+              "WHERE m.aid = ? AND m.state != 3 "
               "ORDER BY e.epno, m.lid");
     q.addBindValue(aid);
-    
-    if (q.exec()) {
-        while (q.next()) {
-            EpisodeCacheEntry entry;
-            entry.lid = q.value(0).toInt();
-            entry.eid = q.value(1).toInt();
-            entry.fid = q.value(2).toInt();
-            entry.state = q.value(3).toInt();
-            entry.viewed = q.value(4).toInt();
-            entry.storage = q.value(5).toString();
-            entry.episodeName = q.value(6).toString();
-            entry.epno = q.value(7).toString();
-            entry.filename = q.value(8).toString();
-            entry.lastPlayed = q.value(9).toLongLong();
-            entry.localFilePath = q.value(10).toString();
-            entry.resolution = q.value(11).toString();
-            entry.quality = q.value(12).toString();
-            entry.groupName = q.value(13).toString();
-            entry.localWatched = q.value(14).toInt();
-            entry.episodeWatched = q.value(15).toInt();
-            entry.fileState = q.value(16).toInt();  // File state bits for version extraction
-            
-            episodes.append(entry);
-        }
-    } else {
+
+    if (!q.exec()) {
         LOG(QString("[MyListCardManager] Failed to query episodes for aid=%1: %2")
             .arg(aid).arg(q.lastError().text()));
-        return;
+        return episodes;
     }
-    
+
+    while (q.next()) {
+        EpisodeCacheEntry entry;
+        entry.lid = q.value(0).toInt();
+        entry.eid = q.value(1).toInt();
+        entry.fid = q.value(2).toInt();
+        entry.state = q.value(3).toInt();
+        entry.viewed = q.value(4).toInt();
+        entry.storage = q.value(5).toString();
+        entry.episodeName = q.value(6).toString();
+        entry.epno = q.value(7).toString();
+        entry.filename = q.value(8).toString();
+        entry.lastPlayed = q.value(9).toLongLong();
+        entry.localFilePath = q.value(10).toString();
+        entry.resolution = q.value(11).toString();
+        entry.quality = q.value(12).toString();
+        entry.groupName = q.value(13).toString();
+        entry.localWatched = q.value(14).toInt();
+        entry.episodeWatched = q.value(15).toInt();
+        entry.fileState = q.value(16).toInt();  // File state bits for version extraction
+        entry.airDate = q.value(17).toLongLong();
+
+        episodes.append(entry);
+    }
+
+    {
+        QMutexLocker locker(&m_mutex);
+        auto it = m_cardCreationDataCache.find(aid);
+        if (it != m_cardCreationDataCache.end()) {
+            it->episodes = episodes;
+        }
+    }
+
+    LOG(QString("[MyListCardManager] Loaded %1 episode entries for aid=%2").arg(episodes.size()).arg(aid));
+    return episodes;
+}
+
+void MyListCardManager::loadEpisodesForCard(AnimeCard *card, int aid)
+{
+    // Query episode data directly from the database
+    // This is used by updateCardFromDatabase() to reload episodes after metadata updates
+    const QList<EpisodeCacheEntry> episodes = queryAndCacheEpisodesForAnime(aid);
+
     // Use the shared helper function to load episodes into the card
     loadEpisodesForCardFromCache(card, aid, episodes);
-    
-    LOG(QString("[MyListCardManager] Loaded %1 episode entries for aid=%2").arg(episodes.size()).arg(aid));
 }
 
 void MyListCardManager::loadEpisodesForCardFromCache(AnimeCard *card, int /*aid*/, const QList<EpisodeCacheEntry>& episodes)
@@ -2001,7 +2019,7 @@ MyListCardManager::AnimeStats MyListCardManager::calculateStatistics(int aid)
     q.prepare("SELECT e.epno, m.viewed "
               "FROM mylist m "
               "LEFT JOIN episode e ON m.eid = e.eid "
-              "WHERE m.aid = ? "
+              "WHERE m.aid = ? AND m.state != 3 "
               "GROUP BY m.eid");
     q.addBindValue(aid);
     
@@ -2179,7 +2197,7 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
     QString statsQuery = QString("SELECT m.aid, e.epno, m.viewed, m.eid "
                                  "FROM mylist m "
                                  "LEFT JOIN episode e ON m.eid = e.eid "
-                                 "WHERE m.aid IN (%1) "
+                                 "WHERE m.aid IN (%1) AND m.state != 3 "
                                  "ORDER BY m.aid").arg(aidsList);
     
     QSqlQuery statsQ(db);
@@ -2261,11 +2279,22 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
                                    "LEFT JOIN local_files lf ON m.local_file = lf.id "
                                    "LEFT JOIN `group` g ON m.gid = g.gid "
                                    "LEFT JOIN watched_episodes we ON m.eid = we.eid "
-                                   "WHERE m.aid IN (%1) "
+                                   "WHERE m.aid IN (%1) AND m.state != 3 "
                                    "ORDER BY m.aid, e.epno, m.lid").arg(aidsList);
     
     QSqlQuery episodesQ(db);
     if (episodesQ.exec(episodesQuery)) {
+        // Replace previously cached episodes for requested anime so repeated
+        // preloads cannot accumulate duplicates or keep deleted entries.
+        {
+            QMutexLocker locker(&m_mutex);
+            for (int aid : aids) {
+                auto it = m_cardCreationDataCache.find(aid);
+                if (it != m_cardCreationDataCache.end()) {
+                    it->episodes.clear();
+                }
+            }
+        }
         while (episodesQ.next()) {
             int aid = episodesQ.value(0).toInt();
             
