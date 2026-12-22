@@ -39,6 +39,7 @@ private slots:
     // Test cases
     void testCardCreation();
     void testStandaloneCardSignals();
+    void testMissingRomajiTitleFallsBackToAvailableTitle();
     void testStaleDeletedEpisodesHiddenAndCacheRefreshed();
     void testContextMenuPopupDoesNotBlockCardDeletion();
     void testCardCaching();
@@ -296,6 +297,32 @@ void TestMyListCardManager::testStandaloneCardSignals()
     QCOMPARE(unlockAnimeSpy.count(), 1);
     QCOMPARE(lockEpisodeSpy.count(), 1);
     QCOMPARE(unlockEpisodeSpy.count(), 1);
+}
+
+void TestMyListCardManager::testMissingRomajiTitleFallsBackToAvailableTitle()
+{
+    // Anime 19716 has no nameromaji/nameenglish and no x-jat title; its only
+    // main title is type=1 language=x-zht. The card must still show that
+    // title instead of the "Anime #19716" fallback.
+    QSqlQuery q(db);
+    q.exec("INSERT INTO anime (aid, nameromaji, nameenglish, eptotal, typename, "
+           "startdate, enddate) VALUES (19716, NULL, NULL, 0, 'Web', '2026-03-02Z', '')");
+    q.exec("INSERT INTO anime_titles (aid, type, language, title) VALUES "
+           "(19716, 1, 'x-zht', 'Fangkai Nage Nuwu (2026)')");
+    q.exec("INSERT INTO anime_titles (aid, type, language, title) VALUES "
+           "(19716, 2, 'x-zht', 'Fang Kai Nage Nuwu (2026)')");
+    q.exec("INSERT INTO anime_titles (aid, type, language, title) VALUES "
+           "(19716, 4, 'en', 'Release That Witch (2026)')");
+    insertTestEpisode(19716, 308861, "Episode 1", "01");
+    insertTestMylistEntry(434732715, 19716, 308861);
+
+    QList<int> aids{19716};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+
+    AnimeCard *card = manager->createStandaloneCard(19716, container);
+    QVERIFY(card != nullptr);
+    QCOMPARE(card->getAnimeTitle(), QString("Fangkai Nage Nuwu (2026)"));
 }
 
 void TestMyListCardManager::testStaleDeletedEpisodesHiddenAndCacheRefreshed()

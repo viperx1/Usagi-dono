@@ -25,6 +25,24 @@ QSet<int> s_metadataDispatchInFlight;
 std::atomic<quint64> s_metadataRequestSequence{0};
 std::atomic<quint64> s_setAnimeIdListSequence{0};
 std::atomic<quint64> s_buildChainsFromCacheSequence{0};
+
+// Main-title languages differ by origin: anime rows often have no
+// nameromaji/nameenglish yet, and not every anime has an x-jat main title
+// (for example Chinese-origin anime can have only an x-zht type=1 title).
+// Pick the same fallback order for every card/update/relation query so an
+// anime never falls back to "Anime #<aid>" when anime_titles has a title.
+const QString kAnimeTitlePreferenceOrder = QStringLiteral(
+    "CASE WHEN t.type = 1 AND t.language = 'x-jat' THEN 0 "
+    "WHEN t.type = 1 THEN 1 "
+    "WHEN t.type = 4 AND t.language = 'en' THEN 2 "
+    "WHEN t.type = 2 AND t.language = 'x-jat' THEN 3 "
+    "WHEN t.type = 4 THEN 4 "
+    "WHEN t.type = 2 THEN 5 "
+    "ELSE 6 END");
+
+const QString kPreferredAnimeTitleSql = QStringLiteral(
+    "(SELECT t.title FROM anime_titles t WHERE t.aid = a.aid "
+    "ORDER BY %1, t.title LIMIT 1)").arg(kAnimeTitlePreferenceOrder);
 }
 
 MyListCardManager::MyListCardManager(QObject *parent)
@@ -1655,13 +1673,12 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     
     // Query updated anime data
     QSqlQuery q(db);
-    q.prepare("SELECT a.nameromaji, a.nameenglish, "
-              "at.title as anime_title, "
-              "a.eps, a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
-              "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list "
-              "FROM anime a "
-              "LEFT JOIN anime_titles at ON a.aid = at.aid AND at.type = 1 "
-              "WHERE a.aid = ?");
+    q.prepare(QString("SELECT a.nameromaji, a.nameenglish, "
+                      "%1 AS anime_title, "
+                      "a.eps, a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
+                      "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list "
+                      "FROM anime a "
+                      "WHERE a.aid = ?").arg(kPreferredAnimeTitleSql));
     q.addBindValue(aid);
     
     if (!q.exec() || !q.next()) {
@@ -2128,13 +2145,13 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
     // (tens of MB in total for big collections) and are loaded lazily via getPosterData()
     // only for cards that are actually created/visible.
     QString animeQuery = QString("SELECT a.aid, a.nameromaji, a.nameenglish, a.eptotal, "
-                                "at.title as anime_title, "
+                                "%1 AS anime_title, "
                                 "a.typename, a.startdate, a.enddate, a.picname, a.category, "
                                 "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, a.hidden, a.is_18_restricted, "
                                 "a.relaidlist, a.relaidtype "
                                 "FROM anime a "
-                                "LEFT JOIN anime_titles at ON a.aid = at.aid AND at.type = 1 AND at.language = 'x-jat' "
-                                "WHERE a.aid IN (%1)").arg(aidsList);
+                                "WHERE a.aid IN (%2)")
+                                .arg(kPreferredAnimeTitleSql, aidsList);
     
     QSqlQuery q(db);
     if (q.exec(animeQuery)) {
@@ -2169,8 +2186,10 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
     // Step 2: Load anime titles for anime without anime table data OR with empty animeTitle
     // This fills in titles from anime_titles table when anime table is missing/incomplete
     qint64 step2Start = timer.elapsed();
-    QString titlesQuery = QString("SELECT aid, title FROM anime_titles "
-                                 "WHERE aid IN (%1) AND type = 1 AND language = 'x-jat'").arg(aidsList);
+    QString titlesQuery = QString("SELECT t.aid, t.title FROM anime_titles t "
+                                 "WHERE t.aid IN (%1) "
+                                 "ORDER BY t.aid, %2, t.title")
+                                 .arg(aidsList, kAnimeTitlePreferenceOrder);
     QSqlQuery tq(db);
     if (tq.exec(titlesQuery)) {
         while (tq.next()) {
@@ -2448,13 +2467,13 @@ void MyListCardManager::preloadRelationDataForChainExpansion(const QList<int>& b
     }
     
     QString query = QString("SELECT a.aid, a.nameromaji, a.nameenglish, a.eptotal, "
-                            "at.title as anime_title, "
+                            "%1 AS anime_title, "
                             "a.typename, a.startdate, a.enddate, a.picname, a.category, "
                             "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, a.hidden, a.is_18_restricted, "
                             "a.relaidlist, a.relaidtype "
                             "FROM anime a "
-                            "LEFT JOIN anime_titles at ON a.aid = at.aid AND at.type = 1 AND at.language = 'x-jat' "
-                            "WHERE a.aid IN (%1)").arg(aidsList);
+                            "WHERE a.aid IN (%2)")
+                            .arg(kPreferredAnimeTitleSql, aidsList);
     QSqlQuery q(db);
     QSet<int> loadedAids;
     
