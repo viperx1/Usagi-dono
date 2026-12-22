@@ -137,6 +137,7 @@ private:
     QString m_currentPromptReason;
     bool m_readOnlyMode = false;
     bool m_previewMode  = true;
+    bool m_deletePending = false;
 
     // ── Header ──
     QLabel *m_previewLabel;

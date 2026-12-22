@@ -48,6 +48,11 @@ CurrentChoiceWidget::CurrentChoiceWidget(DeletionQueue &queue,
 void CurrentChoiceWidget::refresh()
 {
     const MainThreadPhaseGuard phaseGuard("CurrentChoiceWidget::refresh");
+    m_deletePending = false;
+    m_deleteAButton->setEnabled(true);
+    m_deleteBButton->setEnabled(true);
+    m_skipButton->setEnabled(true);
+
     populateWeights();
     populateGroupPreferences();
     populateQueue();
@@ -923,6 +928,7 @@ void CurrentChoiceWidget::clearCards()
 
 void CurrentChoiceWidget::showCardForSide(int aid, QVBoxLayout *container, AnimeCard *&cardSlot)
 {
+    const MainThreadPhaseGuard phaseGuard("CurrentChoiceWidget::showCardForSide");
     if (aid <= 0) return;
     AnimeCard *card = m_cardManager.createStandaloneCard(aid, this);
     if (!card) return;
@@ -963,7 +969,7 @@ DeletionCandidate CurrentChoiceWidget::queryFileDetails(int lid) const
 
 void CurrentChoiceWidget::onDeleteAClicked()
 {
-    if (m_currentALid <= 0) return;
+    if (m_deletePending || m_currentALid <= 0) return;
     if (m_currentBLid > 0) {
         // A vs B: delete A, keep B
         const int keptLid = m_currentBLid;
@@ -1015,12 +1021,21 @@ void CurrentChoiceWidget::onDeleteAClicked()
             ? QStringLiteral("manual") : QString();
         emit deleteFileRequested(m_currentALid, reason, deletionType);
     }
-    refresh();
+
+    // Do not refresh synchronously here. Card creation checks local file
+    // existence, which can block behind the background deletion on the same
+    // volume. Wait for the deletion result / queue rebuild to refresh while
+    // keeping the action buttons disabled so the same lid cannot be requested
+    // twice.
+    m_deletePending = true;
+    m_deleteAButton->setEnabled(false);
+    m_deleteBButton->setEnabled(false);
+    m_skipButton->setEnabled(false);
 }
 
 void CurrentChoiceWidget::onDeleteBClicked()
 {
-    if (m_currentBLid <= 0) return;
+    if (m_deletePending || m_currentBLid <= 0) return;
     // A vs B: delete B, keep A
     const int keptLid = m_currentALid;
     const int deletedLid = m_currentBLid;
@@ -1061,7 +1076,12 @@ void CurrentChoiceWidget::onDeleteBClicked()
         m_queue.recordGroupPreferenceForLids(keptLid, deletedLid);
     }
     emit deleteFileRequested(deletedLid, reason, deletionType);
-    refresh();
+
+    // Do not refresh synchronously here; see onDeleteAClicked().
+    m_deletePending = true;
+    m_deleteAButton->setEnabled(false);
+    m_deleteBButton->setEnabled(false);
+    m_skipButton->setEnabled(false);
 }
 
 void CurrentChoiceWidget::onSkipClicked()

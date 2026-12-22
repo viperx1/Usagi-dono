@@ -1265,6 +1265,10 @@ Window::Window()
     // Refresh Current Choice tab when queue changes or the tab is opened
     connect(deletionQueue, &DeletionQueue::queueRebuilt, this, [this]() {
         if (currentChoiceWidget) currentChoiceWidget->refresh();
+        if (trayIconManager && deletionQueue) {
+            const MainThreadPhaseGuard phaseGuard("Window::queueRebuilt tray");
+            trayIconManager->setDeletionAlertVisible(deletionQueue->needsUserChoice());
+        }
     });
     connect(tabwidget, &QTabWidget::currentChanged, this, [this](int index) {
         if (currentChoiceWidget && tabwidget->widget(index) == pageCurrentChoiceParent) {
@@ -1279,12 +1283,14 @@ Window::Window()
         }
     });
     
-    // Clear tray ❗ when space drops below threshold (checked after file deletion)
-    // Also record deletion in history for the Deletion tab.
+    // Record deletion history for the Deletion tab and schedule the queue
+    // rebuild. Tray alert visibility is updated once the rebuilt queue tells
+    // us whether user choice is actually still needed.
     connect(watchSessionManager, &WatchSessionManager::fileDeleted, this, [this](int lid, int aid) {
         Q_UNUSED(aid);
         // Record deletion history if we have candidate info
         if (deletionHistoryManager && m_pendingDeletionInfo.contains(lid)) {
+            const MainThreadPhaseGuard phaseGuard("Window::fileDeleted history");
             const DeletionCandidate &info = m_pendingDeletionInfo[lid];
             QString deletionType = !info.deletionType.isEmpty() ? info.deletionType
                                  : (info.tier < DeletionTier::LEARNED_PREFERENCE) ? "procedural"
@@ -1298,13 +1304,12 @@ Window::Window()
             m_pendingDeletionInfo.remove(lid);
         }
 
-        if (trayIconManager && watchSessionManager && !watchSessionManager->isDeletionNeeded()) {
-            trayIconManager->setDeletionAlertVisible(false);
-        }
         if (currentChoiceWidget && watchSessionManager) {
+            const MainThreadPhaseGuard phaseGuard("Window::fileDeleted preview");
             currentChoiceWidget->setPreviewMode(!watchSessionManager->isDeletionNeeded());
         }
         if (deletionQueue) {
+            const MainThreadPhaseGuard phaseGuard("Window::fileDeleted scheduleRebuild");
             deletionQueue->scheduleRebuild();
         }
     });
@@ -1361,6 +1366,9 @@ Window::Window()
                     if (watchSessionManager) {
                         watchSessionManager->onFileDeletionResult(result.lid, result.aid, false);
                     }
+                    if (deletionQueue) {
+                        deletionQueue->scheduleRebuild();
+                    }
                 }
             });
             connect(worker, &FileDeletionWorker::finished, deletionThread, &QThread::quit);
@@ -1371,6 +1379,9 @@ Window::Window()
         } else {
             LOG(QString("[Deletion] ERROR: adbapi is null, cannot delete lid=%1").arg(lid));
             m_deletionInFlight = false;
+            if (deletionQueue) {
+                deletionQueue->scheduleRebuild();
+            }
         }
     });
     

@@ -1,5 +1,6 @@
 #include "watchsessionmanager.h"
 #include "logger.h"
+#include "mainlooppping.h"
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QSqlError>
@@ -535,6 +536,7 @@ int WatchSessionManager::getTotalEpisodesForAnime(int aid) const
 
 bool WatchSessionManager::isDeletionNeeded() const
 {
+    const MainThreadPhaseGuard phaseGuard("WatchSessionManager::isDeletionNeeded");
     if (!m_autoMarkDeletionEnabled) {
         return false;
     }

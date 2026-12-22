@@ -430,17 +430,21 @@ void AnimeCard::addEpisode(const EpisodeInfo& episode)
     bool anyFileExists = false;
     int existingFileLid = 0;
     int highestFileVersion = -1;  // Start at -1 to handle files with version 0
+    QList<bool> fileExistence;
+    fileExistence.reserve(episode.files().size());
     
     for (const FileInfo& file : episode.files()) {      
+        bool exists = false;
         if (!file.localFilePath().isEmpty()) {
-            bool exists = QFile::exists(file.localFilePath());
-            if (exists) {
-                anyFileExists = true;
-                // Track highest version file for playback
-                if (file.version() > highestFileVersion) {
-                    existingFileLid = file.lid();
-                    highestFileVersion = file.version();
-                }
+            exists = QFile::exists(file.localFilePath());
+        }
+        fileExistence.append(exists);
+        if (exists) {
+            anyFileExists = true;
+            // Track highest version file for playback
+            if (file.version() > highestFileVersion) {
+                existingFileLid = file.lid();
+                highestFileVersion = file.version();
             }
         } 
     }
@@ -475,19 +479,19 @@ void AnimeCard::addEpisode(const EpisodeInfo& episode)
     episodeItem->setData(2, Qt::UserRole + 1, episode.eid());
     
     // Add file children
-    for (const FileInfo& file : episode.files()) {
+    const QList<FileInfo> episodeFiles = episode.files();
+    for (int fileIndex = 0; fileIndex < episodeFiles.size(); ++fileIndex) {
+        const FileInfo& file = episodeFiles.at(fileIndex);
         QTreeWidgetItem *fileItem = new QTreeWidgetItem(episodeItem);
         
         // Column 0: Empty - no expand button for files
         fileItem->setText(0, "");
         
         // Column 1: Indicator - show file availability only
-        // Watch state is tracked at episode level, not file level
-        // Check if local file exists
-        bool fileExists = false;
-        if (!file.localFilePath().isEmpty()) {
-            fileExists = QFile::exists(file.localFilePath());
-        }
+        // Watch state is tracked at episode level, not file level.
+        // Reuse the existence result from the first pass instead of probing
+        // the filesystem again.
+        const bool fileExists = fileIndex < fileExistence.size() && fileExistence.at(fileIndex);
         
         if (!fileExists) {
             fileItem->setText(1, "✗"); // X for missing files
