@@ -9,6 +9,7 @@
 #include "deletionhistoryentry.h"
 #include "logger.h"
 #include "mainlooppping.h"
+#include <QApplication>
 #include <QHeaderView>
 #include <QMessageBox>
 #include <QDateTime>
@@ -914,15 +915,35 @@ void CurrentChoiceWidget::updateGroupPreferenceButtons(const DeletionCandidate &
 
 void CurrentChoiceWidget::clearCards()
 {
+    auto releaseCard = [](AnimeCard *&card) {
+        if (!card) {
+            return;
+        }
+        // Close any popup menu owned by this card before retiring it. Card
+        // context menus are non-blocking, but a queue rebuild can refresh
+        // this widget while such a menu is still open.
+        if (QWidget *popup = QApplication::activePopupWidget()) {
+            if (popup == card || popup->parentWidget() == card) {
+                popup->close();
+            }
+        }
+        // Refresh can run from queueRebuilt signals/timers while widget or
+        // event callbacks still hold references to the card. Detach it from
+        // the visible layout immediately and defer destruction to the event
+        // loop instead of deleting it synchronously in the middle of those
+        // callbacks.
+        card->hide();
+        card->deleteLater();
+        card = nullptr;
+    };
+
     if (m_cardA) {
         m_sideALayout->removeWidget(m_cardA);
-        delete m_cardA;
-        m_cardA = nullptr;
+        releaseCard(m_cardA);
     }
     if (m_cardB) {
         m_sideBLayout->removeWidget(m_cardB);
-        delete m_cardB;
-        m_cardB = nullptr;
+        releaseCard(m_cardB);
     }
 }
 

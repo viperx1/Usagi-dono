@@ -16,6 +16,18 @@
 // UI icon constants
 namespace {
     const QString DOWNLOAD_ICON = QString::fromUtf8("\xE2\xAC\x87");  // UTF-8 encoded down arrow (⬇)
+
+    // Card context menus must not run a blocking exec() nested event loop:
+    // DeletionQueue rebuilds and queueRebuilt refreshes can fire timers while
+    // the menu is open, replacing and deleting this card. A stack-local menu
+    // parented to the card then gets destroyed by the card (and unwinds onto
+    // a deleted object), which corrupts the heap. Popup is asynchronous, the
+    // menu is owned by the card, and WA_DeleteOnClose cleans it up on close.
+    void popupContextMenu(QMenu *menu, const QPoint &globalPos)
+    {
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        menu->popup(globalPos);
+    }
 }
 
 AnimeCard::AnimeCard(QWidget *parent)
@@ -218,7 +230,7 @@ void AnimeCard::setupUI()
             return;
         }
         
-        QMenu contextMenu(this);
+        QMenu *contextMenu = new QMenu(this);
         
         // Check if this is an episode item (has no parent) or a file item (has parent)
         if (!item->parent()) {
@@ -228,31 +240,31 @@ void AnimeCard::setupUI()
             
             if (lid > 0) {
                 // Add "Start session from here" option
-                QAction *startSessionAction = contextMenu.addAction("Start session from here");
+                QAction *startSessionAction = contextMenu->addAction("Start session from here");
                 connect(startSessionAction, &QAction::triggered, this, [this, lid]() {
                     emit startSessionFromEpisodeRequested(lid);
                 });
-                contextMenu.addSeparator();
+                contextMenu->addSeparator();
             }
             
             if (eid > 0) {
-                QAction *markWatchedAction = contextMenu.addAction("Mark episode as watched");
+                QAction *markWatchedAction = contextMenu->addAction("Mark episode as watched");
                 connect(markWatchedAction, &QAction::triggered, this, [this, eid]() {
                     emit markEpisodeWatchedRequested(eid);
                 });
                 
-                contextMenu.addSeparator();
+                contextMenu->addSeparator();
                 
                 // Lock/unlock episode
                 bool isLocked = m_isAnimeLocked || m_lockedEpisodeIds.contains(eid);
                 if (isLocked && !m_isAnimeLocked) {
-                    QAction *unlockEpAction = contextMenu.addAction(
+                    QAction *unlockEpAction = contextMenu->addAction(
                         QString::fromUtf8("\xF0\x9F\x94\x93 Unlock episode"));
                     connect(unlockEpAction, &QAction::triggered, this, [this, eid]() {
                         emit unlockEpisodeRequested(eid);
                     });
                 } else if (!isLocked) {
-                    QAction *lockEpAction = contextMenu.addAction(
+                    QAction *lockEpAction = contextMenu->addAction(
                         QString::fromUtf8("\xF0\x9F\x94\x92 Lock episode (keep files)"));
                     connect(lockEpAction, &QAction::triggered, this, [this, eid]() {
                         emit lockEpisodeRequested(eid);
@@ -260,34 +272,42 @@ void AnimeCard::setupUI()
                 }
             }
             
-            if (!contextMenu.isEmpty()) {
-                contextMenu.exec(m_episodeTree->mapToGlobal(pos));
+            if (!contextMenu->isEmpty()) {
+                popupContextMenu(contextMenu, m_episodeTree->mapToGlobal(pos));
+            } else {
+                delete contextMenu;
             }
         } else {
             // File item - show file-level options
             int lid = item->data(2, Qt::UserRole).toInt();
             if (lid > 0) {
                 // Add "Start session from here" option
-                QAction *startSessionAction = contextMenu.addAction("Start session from here");
+                QAction *startSessionAction = contextMenu->addAction("Start session from here");
                 connect(startSessionAction, &QAction::triggered, this, [this, lid]() {
                     emit startSessionFromEpisodeRequested(lid);
                 });
-                contextMenu.addSeparator();
+                contextMenu->addSeparator();
                 
-                QAction *markFileWatchedAction = contextMenu.addAction("Mark file as watched");
+                QAction *markFileWatchedAction = contextMenu->addAction("Mark file as watched");
                 connect(markFileWatchedAction, &QAction::triggered, this, [this, lid]() {
                     emit markFileWatchedRequested(lid);
                 });
                 
-                contextMenu.addSeparator();
+                contextMenu->addSeparator();
                 
                 // Destructive action - delete file completely
-                QAction *deleteFileAction = contextMenu.addAction("Delete file...");
+                QAction *deleteFileAction = contextMenu->addAction("Delete file...");
                 connect(deleteFileAction, &QAction::triggered, this, [this, lid]() {
                     emit deleteFileRequested(lid);
                 });
                 
-                contextMenu.exec(m_episodeTree->mapToGlobal(pos));
+                if (!contextMenu->isEmpty()) {
+                    popupContextMenu(contextMenu, m_episodeTree->mapToGlobal(pos));
+                } else {
+                    delete contextMenu;
+                }
+            } else {
+                delete contextMenu;
             }
         }
     });
@@ -670,35 +690,35 @@ void AnimeCard::mousePressEvent(QMouseEvent *event)
 
 void AnimeCard::contextMenuEvent(QContextMenuEvent *event)
 {
-    QMenu contextMenu(this);
+    QMenu *contextMenu = new QMenu(this);
     
-    QAction *fetchDataAction = contextMenu.addAction("Fetch data");
+    QAction *fetchDataAction = contextMenu->addAction("Fetch data");
     connect(fetchDataAction, &QAction::triggered, this, [this]() {
         emit fetchDataRequested(m_animeId);
     });
     
-    QAction *hideAction = contextMenu.addAction(m_isHidden ? "Unhide" : "Hide");
+    QAction *hideAction = contextMenu->addAction(m_isHidden ? "Unhide" : "Hide");
     connect(hideAction, &QAction::triggered, this, [this]() {
         emit hideCardRequested(m_animeId);
     });
     
-    contextMenu.addSeparator();
+    contextMenu->addSeparator();
     
     if (m_isAnimeLocked) {
-        QAction *unlockAction = contextMenu.addAction(
+        QAction *unlockAction = contextMenu->addAction(
             QString::fromUtf8("\xF0\x9F\x94\x93 Unlock anime"));  // 🔓
         connect(unlockAction, &QAction::triggered, this, [this]() {
             emit unlockAnimeRequested(m_animeId);
         });
     } else {
-        QAction *lockAction = contextMenu.addAction(
+        QAction *lockAction = contextMenu->addAction(
             QString::fromUtf8("\xF0\x9F\x94\x92 Lock anime (keep all)"));  // 🔒
         connect(lockAction, &QAction::triggered, this, [this]() {
             emit lockAnimeRequested(m_animeId);
         });
     }
     
-    contextMenu.exec(event->globalPos());
+    popupContextMenu(contextMenu, event->globalPos());
 }
 
 void AnimeCard::setHidden(bool hidden)

@@ -10,6 +10,9 @@
 #include <QTreeWidget>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QApplication>
+#include <QContextMenuEvent>
+#include <QMenu>
 
 
 // Global adbapi used by MyListCardManager
@@ -37,6 +40,7 @@ private slots:
     void testCardCreation();
     void testStandaloneCardSignals();
     void testStaleDeletedEpisodesHiddenAndCacheRefreshed();
+    void testContextMenuPopupDoesNotBlockCardDeletion();
     void testCardCaching();
     void testIndividualUpdate();
     void testBatchUpdates();
@@ -357,6 +361,40 @@ void TestMyListCardManager::testStaleDeletedEpisodesHiddenAndCacheRefreshed()
     QCOMPARE(episodeItem->text(1), QString::fromUtf8("\xE2\x96\xB6"));  // playable, not missing X
     QVERIFY(episodeItem->text(2).contains("2 files"));
     QVERIFY(!episodeItem->text(2).contains("Deleted"));
+}
+
+void TestMyListCardManager::testContextMenuPopupDoesNotBlockCardDeletion()
+{
+    insertTestAnime(3, "Test Anime 3");
+    insertTestEpisode(3, 3, "Episode 1", "1");
+    insertTestMylistEntry(3, 3, 3);
+    QList<int> aids{3};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+
+    AnimeCard *card = manager->createStandaloneCard(3, container);
+    QVERIFY(card != nullptr);
+    card->show();
+    QCoreApplication::processEvents();
+
+    // A card context menu must not run a blocking nested event loop.
+    QContextMenuEvent event(QContextMenuEvent::Mouse,
+                            QPoint(5, 5),
+                            card->mapToGlobal(QPoint(5, 5)));
+    QApplication::sendEvent(card, &event);
+
+    QWidget *popup = QApplication::activePopupWidget();
+    QVERIFY(popup != nullptr);
+    QVERIFY(qobject_cast<QMenu *>(popup) != nullptr);
+    QCOMPARE(popup->parentWidget(), card);
+
+    // Queue-rebuild refreshes can retire the owning card while its menu is
+    // still open; deleting the card must tear down the popup safely.
+    delete card;
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+    QVERIFY(QApplication::activePopupWidget() == nullptr);
 }
 
 void TestMyListCardManager::testCardCaching()
