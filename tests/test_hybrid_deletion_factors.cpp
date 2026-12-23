@@ -52,6 +52,8 @@ private slots:
     void testLockedEpisodeOffersDuplicateWithSameMetadata();
     void testLockedEpisodeKeepsPreferredLanguageOverQuality();
     void testQualityComparisonUsesOrderedQualityRank();
+    void testCompositeQualityDuplicateDetected();
+    void testIncompleteVideoMetadataNotLowerQualityDuplicate();
     void testMissingQualityIsNotLowerQualityDuplicate();
     void testCandidateDisplayMetadataUsesTitleFallback();
 
@@ -933,6 +935,54 @@ void TestHybridDeletionFactors::testQualityComparisonUsesOrderedQualityRank()
     QCOMPARE(lowFile.replacementLid, 4);
     QVERIFY(lowFile.reason.contains("low"));
     QVERIFY(lowFile.reason.contains("very high"));
+}
+
+void TestHybridDeletionFactors::testCompositeQualityDuplicateDetected()
+{
+    insertAnime(86, 12);
+    insertFile(1, 86, 861, 1131, 200LL * 1024 * 1024, "/test/composite-high.mkv", 1,
+               8000, "1920x1080", "H.264", 1200);
+    insertFile(2, 86, 861, 1132, 200LL * 1024 * 1024, "/test/composite-low.mkv", 1,
+               2000, "1920x1080", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid IN (1131, 1132)"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate high = classifier.classify(1);
+    QVERIFY(high.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+
+    const DeletionCandidate low = classifier.classify(2);
+    QCOMPARE(low.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(low.replacementLid, 1);
+    QVERIFY(low.reason.contains("Video:") || low.reason.contains("video:"));
+}
+
+void TestHybridDeletionFactors::testIncompleteVideoMetadataNotLowerQualityDuplicate()
+{
+    insertAnime(87, 12);
+    insertFile(1, 87, 871, 1141, 200LL * 1024 * 1024, "/test/composite-incomplete.mkv", 1,
+               0, "0x0", "unknown", 0);
+    insertFile(2, 87, 871, 1142, 200LL * 1024 * 1024, "/test/composite-complete.mkv", 1,
+               8000, "1920x1080", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid IN (1141, 1142)"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate incomplete = classifier.classify(1);
+    QVERIFY(incomplete.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(incomplete.tier, static_cast<int>(DeletionTier::PROTECTED));
 }
 
 void TestHybridDeletionFactors::testMissingQualityIsNotLowerQualityDuplicate()

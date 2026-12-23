@@ -827,6 +827,35 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
         return c;  // Missing quality metadata is not proof of low quality
     }
 
+    const auto ownIt = m_episodeAlternatives.constFind(eid);
+    const EpisodeAlternative *ownAlt = nullptr;
+    if (ownIt != m_episodeAlternatives.constEnd()) {
+        for (const EpisodeAlternative &candidate : ownIt.value()) {
+            if (candidate.lid == lid) {
+                ownAlt = &candidate;
+                break;
+            }
+        }
+    }
+    auto hasComparableVideoMetadata = [this](const EpisodeAlternative &alt) {
+        if (alt.resolution.trimmed().isEmpty()) return false;
+        if (m_sessionManager.getResolutionMegapixels(alt.resolution) <= 0.0) return false;
+        const QString codec = alt.videoCodec.trimmed().toLower();
+        if (codec.isEmpty() || codec == QLatin1String("unknown")) return false;
+        if (alt.videoBitrate <= 0 && !(alt.fileSize > 0 && alt.length > 0)) return false;
+        return true;
+    };
+    auto videoLabel = [](const EpisodeAlternative &alt) {
+        const QString resolution = alt.resolution.trimmed().isEmpty()
+            ? QStringLiteral("unknown resolution") : alt.resolution.trimmed();
+        const QString codec = alt.videoCodec.trimmed().isEmpty()
+            ? QStringLiteral("unknown codec") : alt.videoCodec.trimmed();
+        if (alt.videoBitrate > 0) {
+            return QString("%1 %2 %3 kbps").arg(resolution, codec).arg(alt.videoBitrate);
+        }
+        return QString("%1 %2").arg(resolution, codec);
+    };
+
     // Check for higher-quality local file for the same episode
     const auto alternatives = m_episodeAlternatives.value(eid);
     for (const EpisodeAlternative &alt : alternatives) {
@@ -837,12 +866,30 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
             continue;
         }
         const int altQualityScore = qualityScore(alt.quality);
+        if (altQualityScore < 0) {
+            // Missing quality metadata on the alternative is not proof it is better.
+            continue;
+        }
         if (altQualityScore > ownQualityScore) {
             c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
             c.replacementLid  = alt.lid;
             c.replacementPath = alt.path;
             c.reason = QString("Lower quality duplicate (quality: %1 -> %2)")
                 .arg(quality, alt.quality);
+            c.learnedScore = 0.0;
+            return c;
+        }
+        // Same AniDB quality string: compare the composite video quality
+        // (resolution, codec generation, bitrate relative to expected).
+        if (altQualityScore == ownQualityScore && ownAlt
+                && hasComparableVideoMetadata(*ownAlt)
+                && hasComparableVideoMetadata(alt)
+                && alt.compositeQuality > ownAlt->compositeQuality + 1e-9) {
+            c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
+            c.replacementLid  = alt.lid;
+            c.replacementPath = alt.path;
+            c.reason = QString("Lower quality duplicate (video: %1 -> %2)")
+                .arg(videoLabel(*ownAlt), videoLabel(alt));
             c.learnedScore = 0.0;
             return c;
         }
