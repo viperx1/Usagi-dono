@@ -56,6 +56,7 @@ private slots:
     void testSourceRankBeatsCodecAndBitrate();
     void testCodecRankBeatsRawBitrate();
     void testSourceRankOrder();
+    void testUnknownSourceIsNeutral();
     void testIncompleteVideoMetadataNotLowerQualityDuplicate();
     void testMissingQualityIsNotLowerQualityDuplicate();
     void testCandidateDisplayMetadataUsesTitleFallback();
@@ -1028,8 +1029,9 @@ void TestHybridDeletionFactors::testSourceRankOrder()
     insertAnime(90, 12);
     const QStringList sources = {
         QStringLiteral("Blu-ray"), QStringLiteral("www"),
-        QStringLiteral("HDTV"), QStringLiteral("DVD"),
-        QStringLiteral("TV"), QStringLiteral("LD")
+        QStringLiteral("DVD"), QStringLiteral("HDTV"),
+        QStringLiteral("LD"), QStringLiteral("DTV"),
+        QStringLiteral("TV"), QStringLiteral("VHS")
     };
     const int pairCount = sources.size() - 1;
     for (int i = 0; i < pairCount; ++i) {
@@ -1060,13 +1062,40 @@ void TestHybridDeletionFactors::testSourceRankOrder()
     WatchSessionManager sessionManager;
     HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
 
-    // Blu-ray > www > HDTV > DVD > TV > LD.
+    // Blu-ray > www > DVD > HDTV > LD > DTV > TV > VHS.
     for (int i = 0; i < pairCount; ++i) {
         const DeletionCandidate lower = classifier.classify(i * 2 + 2);
         QCOMPARE(lower.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
         QCOMPARE(lower.replacementLid, i * 2 + 1);
         QVERIFY(lower.reason.contains("source"));
     }
+}
+
+void TestHybridDeletionFactors::testUnknownSourceIsNeutral()
+{
+    insertAnime(91, 12);
+    insertFile(1, 91, 911, 1201, 200LL * 1024 * 1024, "/test/source-unknown.mkv", 1,
+               8000, "1920x1080", "H.264", 1200);
+    insertFile(2, 91, 911, 1202, 200LL * 1024 * 1024, "/test/source-known.mkv", 1,
+               2000, "1920x1080", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid IN (1201, 1202)"));
+    QVERIFY(q.exec("UPDATE file SET source = 'www' WHERE fid = 1202"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate unknownSource = classifier.classify(1);
+    QVERIFY(unknownSource.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+
+    const DeletionCandidate knownSource = classifier.classify(2);
+    QCOMPARE(knownSource.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(knownSource.replacementLid, 1);
+    QVERIFY(knownSource.reason.contains("video"));
 }
 
 void TestHybridDeletionFactors::testIncompleteVideoMetadataNotLowerQualityDuplicate()

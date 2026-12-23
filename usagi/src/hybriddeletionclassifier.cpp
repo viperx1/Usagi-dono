@@ -60,20 +60,24 @@ int qualityScore(const QString &quality)
     return -1;
 }
 
-// Source category ranking. Higher = better source generation.
+// Source category ranking. Higher = better original source category.
+// Unknown/unmapped sources return 0 and are treated as neutral rather than
+// proof that a file is lower quality.
 int sourceRank(const QString &source)
 {
     const QString s = source.trimmed().toLower();
     if (s.isEmpty() || s == "unknown") return 0;
     if (s.contains("blu-ray") || s.contains("bluray")
-        || s.contains("hd-dvd") || s.contains("hddvd")) return 70;
-    if (s.contains("www") || s.contains("web") || s.contains("web-dl")
-        || s.contains("webdl") || s.contains("webrip")) return 60;
-    if (s.contains("hdtv")) return 50;
-    if (s.contains("dvd")) return 40;
-    if (s == "tv" || s.contains("dtv") || s.contains("tvrip")) return 30;
-    if (s.contains("laserdisc") || s == "ld" || s.contains("vhs")
-        || s.contains("vcd") || s.contains("svcd")) return 20;
+        || s.contains("hd-dvd") || s.contains("hddvd")) return 90;
+    if (s.contains("www") || s == "web" || s.contains("web-dl")
+        || s.contains("webdl") || s.contains("webrip")) return 80;
+    if (s.contains("dvd")) return 70;
+    if (s.contains("hdtv")) return 60;
+    if (s.contains("laserdisc") || s == "ld") return 50;
+    if (s == "dtv" || s.contains("digital tv")) return 40;
+    if (s == "tv" || s.contains("tvrip")) return 30;
+    if (s.contains("vhs")) return 20;
+    if (s.contains("vcd") || s.contains("svcd") || s.contains("camcorder")) return 10;
     return 0;
 }
 
@@ -335,7 +339,8 @@ bool HybridDeletionClassifier::isHigherRatedAlternative(
     }
     const int lhsSourceRank = sourceRank(lhs.source);
     const int rhsSourceRank = sourceRank(rhs.source);
-    if (lhsSourceRank != rhsSourceRank) {
+    if (lhsSourceRank > 0 && rhsSourceRank > 0
+            && lhsSourceRank != rhsSourceRank) {
         return lhsSourceRank > rhsSourceRank;
     }
     const int lhsCodecRank = codecQualityRank(lhs.videoCodec);
@@ -925,12 +930,13 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
         if (comparableVideo) {
             const int ownSourceRank = sourceRank(ownAlt->source);
             const int altSourceRank = sourceRank(alt.source);
-            if (altSourceRank > ownSourceRank) {
-                assignDuplicate(alt, QString("Lower quality duplicate (source: %1 -> %2)")
-                    .arg(sourceLabel(*ownAlt), sourceLabel(alt)));
-                return c;
-            }
-            if (altSourceRank < ownSourceRank) {
+            if (ownSourceRank > 0 && altSourceRank > 0
+                    && ownSourceRank != altSourceRank) {
+                if (altSourceRank > ownSourceRank) {
+                    assignDuplicate(alt, QString("Lower quality duplicate (source: %1 -> %2)")
+                        .arg(sourceLabel(*ownAlt), sourceLabel(alt)));
+                    return c;
+                }
                 continue;
             }
             const int ownCodecRank = codecQualityRank(ownAlt->videoCodec);
