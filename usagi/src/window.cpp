@@ -3632,10 +3632,49 @@ void Window::updateEpisodeInTree(int eid, int aid)
 
 void Window::updateOrAddMylistEntry(int lid)
 {
-	if (cardManager) {
-		cardManager->updateOrAddMylistEntry(lid);
-		// Backward compatibility: update animeCards list
-		animeCards = cardManager->getAllCards();
+	if (!cardManager) {
+		return;
+	}
+
+	const bool initialLoadComplete = cardManager->isInitialLoadComplete();
+	int aid = 0;
+	if (initialLoadComplete) {
+		QSqlDatabase db = QSqlDatabase::database();
+		if (db.isOpen()) {
+			QSqlQuery q(db);
+			q.prepare("SELECT aid FROM mylist WHERE lid = ? AND state != 3");
+			q.addBindValue(lid);
+			if (q.exec() && q.next()) {
+				aid = q.value(0).toInt();
+			}
+		}
+	}
+
+	cardManager->updateOrAddMylistEntry(lid);
+	// Backward compatibility: update animeCards list
+	animeCards = cardManager->getAllCards();
+
+	if (!initialLoadComplete || aid <= 0) {
+		return;
+	}
+
+	// New mylist entries can arrive after the initial mylist snapshot was
+	// loaded. Keep the filter caches in sync so "In My List" and search see
+	// the anime immediately instead of only after a restart or filter toggle.
+	bool cacheChanged = false;
+	if (!mylistAnimeIdSet.contains(aid)) {
+		mylistAnimeIdSet.insert(aid);
+		cacheChanged = true;
+	}
+	if (!allAnimeIdsList.contains(aid)) {
+		allAnimeIdsList.append(aid);
+		cacheChanged = true;
+	}
+	if (cacheChanged) {
+		LOG(QString("[Window] Added aid=%1 to MyList filter caches after mylist update for lid=%2")
+			.arg(aid).arg(lid));
+		applyMylistFilters();
+		sortMylistCards(filterSidebar ? filterSidebar->getSortIndex() : 0);
 	}
 }
 

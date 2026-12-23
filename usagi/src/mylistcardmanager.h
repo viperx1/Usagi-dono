@@ -98,6 +98,7 @@ public:
     
     // Mark initial loading as complete (called after first mylist load)
     void setInitialLoadComplete() { m_initialLoadComplete = true; }
+    bool isInitialLoadComplete() const { return m_initialLoadComplete; }
     
     // Clear all cards (when switching views or shutting down)
     void clearAllCards();
