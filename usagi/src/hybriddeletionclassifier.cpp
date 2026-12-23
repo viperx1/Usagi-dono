@@ -60,16 +60,6 @@ int qualityScore(const QString &quality)
     return -1;
 }
 
-// WEB-DL is a direct stream download with no capture/re-encode generation;
-// prefer it over a WEBRip of the same episode when technical quality is close.
-double sourcePreferenceBonus(const QString &path)
-{
-    const QString lower = path.toLower();
-    if (lower.contains("web-dl") || lower.contains("webdl")) {
-        return 1.0;
-    }
-    return 0.0;
-}
 
 QString episodeLabelFor(const QString &epnoRaw, const QString &nameRaw)
 {
@@ -274,9 +264,8 @@ double HybridDeletionClassifier::computeCompositeQuality(
     const double qualityComponent = (rank >= 0 ? rank : 3) * 0.5;
 
     // Bitrate normalization already accounts for codec compression
-    // efficiency, so adding another codec bonus would double-count it.
-    return resolutionScore + bitrateNorm + qualityComponent
-         + sourcePreferenceBonus(alt.path);
+    // efficiency, so no separate codec-name bonus is added.
+    return resolutionScore + bitrateNorm + qualityComponent;
 }
 
 bool HybridDeletionClassifier::isHigherRatedAlternative(
