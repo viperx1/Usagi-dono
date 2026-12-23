@@ -420,7 +420,12 @@ void VirtualFlowLayout::showEvent(QShowEvent *event)
 bool VirtualFlowLayout::event(QEvent *event)
 {
     if (event->type() == QEvent::LayoutRequest) {
-        // Let calculateLayout and updateVisibleItems handle their own re-entrancy guards
+        // A LayoutRequest can be delivered synchronously from inside
+        // calculateLayout()/setMinimumHeight() or while refresh() is updating
+        // visible widgets. Do not recurse into visible-item creation there.
+        if (m_inLayoutUpdate || m_inVisibleUpdate) {
+            return true;
+        }
         calculateLayout();
         updateVisibleItems();
         return true;
@@ -535,17 +540,29 @@ void VirtualFlowLayout::calculateLayout()
 
 void VirtualFlowLayout::updateVisibleItems()
 {
-    // Note: We don't need a re-entrancy guard here because:
-    // 1. calculateLayout() has a guard that prevents re-entry during setGeometry calls
-    // 2. updateVisibleItems is typically called right after calculateLayout from the same entry point
-    // 3. If called from a recursive event, calculateLayout's guard will block the chain
-    
+    if (m_inVisibleUpdate) {
+        return;
+    }
     if (!m_itemFactory || m_itemCount == 0) {
         return;
     }
+    m_inVisibleUpdate = true;
+    auto guardReset = qScopeGuard([this]() {
+        m_inVisibleUpdate = false;
+    });
     
     int firstVisible, lastVisible;
     getVisibleRange(firstVisible, lastVisible);
+    if (lastVisible - firstVisible + 1 > MAX_VISIBLE_ITEMS) {
+        const int requested = lastVisible - firstVisible + 1;
+        lastVisible = qMin(lastVisible, firstVisible + MAX_VISIBLE_ITEMS - 1);
+        LOG(QString("[VirtualFlowLayout] Clamping visible range from %1 to %2 items (first=%3 last=%4 itemCount=%5 columns=%6 viewport=%7x%8)")
+            .arg(requested).arg(lastVisible - firstVisible + 1)
+            .arg(firstVisible).arg(lastVisible).arg(m_itemCount)
+            .arg(m_columnsPerRow)
+            .arg(m_scrollArea ? m_scrollArea->viewport()->width() : width())
+            .arg(m_scrollArea ? m_scrollArea->viewport()->height() : height()));
+    }
     
     // Check if the range has changed
     if (firstVisible == m_cachedFirstVisible && lastVisible == m_cachedLastVisible) {

@@ -159,11 +159,13 @@ private:
     // Deferred update timer to handle initialization timing
     QTimer *m_deferredUpdateTimer;
     
-    // Re-entrancy guard for layout operations (calculateLayout and updateVisibleItems)
+    // Re-entrancy guards for layout operations (calculateLayout and updateVisibleItems)
     bool m_inLayoutUpdate = false;
+    bool m_inVisibleUpdate = false;
     
     // Constants
     static constexpr int BUFFER_ROWS = 2;  // Extra rows to render above/below viewport
+    static constexpr int MAX_VISIBLE_ITEMS = 300;  // Upper bound for pathological viewport sizes
 };
 
 #endif // VIRTUALFLOWLAYOUT_H

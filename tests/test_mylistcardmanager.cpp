@@ -13,6 +13,11 @@
 #include <QApplication>
 #include <QContextMenuEvent>
 #include <QMenu>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QTabWidget>
+#include <QVBoxLayout>
+#include "../usagi/src/virtualflowlayout.h"
 
 
 // Global adbapi used by MyListCardManager
@@ -43,6 +48,7 @@ private slots:
     void testLockMarksSurviveTitleAndEpisodeRefresh();
     void testStaleDeletedEpisodesHiddenAndCacheRefreshed();
     void testContextMenuPopupDoesNotBlockCardDeletion();
+    void testVirtualFlowRefreshVisibleRange();
     void testCardCaching();
     void testIndividualUpdate();
     void testBatchUpdates();
@@ -477,6 +483,57 @@ void TestMyListCardManager::testContextMenuPopupDoesNotBlockCardDeletion()
     QTest::qWait(20);
     QCoreApplication::processEvents();
     QVERIFY(QApplication::activePopupWidget() == nullptr);
+}
+
+void TestMyListCardManager::testVirtualFlowRefreshVisibleRange()
+{
+    QTabWidget tabs;
+    QWidget *pageDeletion = new QWidget();
+    QWidget *pageMylist = new QWidget();
+    QVBoxLayout *pageLayout = new QVBoxLayout(pageMylist);
+    QScrollArea *area = new QScrollArea(pageMylist);
+    area->setWidgetResizable(true);
+    VirtualFlowLayout *flow = new VirtualFlowLayout();
+    flow->setSpacing(10, 10);
+    flow->setItemSize(QSize(600, 450));
+    area->setWidget(flow);
+    flow->setScrollArea(area);
+    pageLayout->addWidget(area);
+    tabs.addTab(pageMylist, "Anime");
+    tabs.addTab(pageDeletion, "Deletion");
+    tabs.setCurrentIndex(1);
+    tabs.resize(2750, 1100);
+
+    int created = 0;
+    flow->setItemFactory([&created](int index) -> QWidget* {
+        ++created;
+        QWidget *w = new QFrame;
+        w->setFixedSize(600, 450);
+        w->setProperty("idx", index);
+        return w;
+    });
+    flow->setItemCount(14988);
+    tabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
+    QCoreApplication::processEvents();
+    qDebug() << "created hidden" << created;
+    tabs.setCurrentIndex(0);
+    QCoreApplication::processEvents();
+    QTest::qWait(50);
+    QCoreApplication::processEvents();
+    qDebug() << "created after tab show" << created;
+    created = 0;
+    flow->refresh();
+    QCoreApplication::processEvents();
+    qDebug() << "created during refresh visible" << created;
+    QVERIFY(created < 100);
+    tabs.setCurrentIndex(1);
+    QCoreApplication::processEvents();
+    created = 0;
+    flow->refresh();
+    QCoreApplication::processEvents();
+    qDebug() << "created during refresh hidden" << created;
+    QVERIFY(created < 100);
 }
 
 void TestMyListCardManager::testCardCaching()

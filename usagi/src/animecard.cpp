@@ -688,11 +688,13 @@ void AnimeCard::mousePressEvent(QMouseEvent *event)
             LOG(QString("[AnimeCard] Card clicked for aid=%1, m_needsFetch=%2").arg(m_animeId).arg(m_needsFetch));
             emit cardClicked(m_animeId);
             
-            // Auto-fetch missing data when card is clicked if data is needed
-            // Always emit fetchDataRequested - let MyListCardManager decide what needs fetching
-            LOG(QString("[AnimeCard] Emitting fetchDataRequested for aid=%1 (m_needsFetch=%2)")
-                .arg(m_animeId).arg(m_needsFetch));
-            emit fetchDataRequested(m_animeId);
+            // Auto-fetch missing data when a card that needs it is clicked.
+            // Manual Fetch data from the context menu always emits the signal.
+            if (m_needsFetch) {
+                LOG(QString("[AnimeCard] Emitting fetchDataRequested for aid=%1 (m_needsFetch=%2)")
+                    .arg(m_animeId).arg(m_needsFetch));
+                emit fetchDataRequested(m_animeId);
+            }
         }
     }
     QFrame::mousePressEvent(event);
