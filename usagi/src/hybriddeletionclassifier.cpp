@@ -60,6 +60,21 @@ int qualityScore(const QString &quality)
     return -1;
 }
 
+// Codec generation ranking used only when choosing the highest-rated file
+// under a lock. Higher = better generation. Unknown codecs are treated as
+// H.264/AVC, matching WatchSessionManager::getCodecEfficiency().
+double codecGenerationScore(const QString &codec)
+{
+    const QString c = codec.toLower().trimmed();
+    if (c.contains("av1") || c.contains("av01")) return 4.0;
+    if (c.contains("hevc") || c.contains("h265") || c.contains("h.265") || c.contains("x265")) return 3.0;
+    if (c.contains("vp9") || c.contains("vp09")) return 2.5;
+    if (c.contains("h264") || c.contains("h.264") || c.contains("avc") || c.contains("x264")) return 2.0;
+    if (c.contains("xvid") || c.contains("divx") || c.contains("mpeg4") || c.contains("h263")) return 1.0;
+    if (c.contains("mpeg2") || c.contains("mpeg-2")) return 0.5;
+    return 2.0;
+}
+
 QString episodeLabelFor(const QString &epnoRaw, const QString &nameRaw)
 {
     const QString epno = epnoRaw.trimmed();
@@ -93,9 +108,21 @@ void HybridDeletionClassifier::refreshCaches() const
     m_groupPreferences.ensureTablesExist();
     m_groupPreferenceEdges = m_groupPreferences.allPreferences();
 
+    m_preferredBitrate = 3.5;
+    {
+        QSqlQuery bitrateQ(db);
+        if (bitrateQ.exec("SELECT value FROM settings WHERE name = 'preferredBitrate'")
+                && bitrateQ.next()) {
+            const double configured = bitrateQ.value(0).toDouble();
+            if (configured > 0.0) {
+                m_preferredBitrate = configured;
+            }
+        }
+    }
+
     QSqlQuery q(db);
     if (!q.exec("SELECT m.lid, m.eid, lf.path, f.state, f.quality, f.lang_dub, f.lang_sub, "
-                "f.gid, g.name "
+                "f.gid, g.name, f.size, f.bitrate_video, f.resolution, f.codec_video, f.length "
                 "FROM mylist m "
                 "JOIN local_files lf ON lf.id = m.local_file "
                 "LEFT JOIN file f ON f.fid = m.fid "
@@ -105,14 +132,35 @@ void HybridDeletionClassifier::refreshCaches() const
     }
     while (q.next()) {
         EpisodeAlternative alt;
-        alt.lid       = q.value(0).toInt();
-        alt.path      = q.value(2).toString();
-        alt.state     = q.value(3).toInt();
-        alt.quality   = q.value(4).toString();
-        alt.audioLang = q.value(5).toString();
-        alt.subLang   = q.value(6).toString();
-        alt.gid       = q.value(7).toInt();
-        alt.groupName = q.value(8).toString();
+        alt.lid          = q.value(0).toInt();
+        alt.path         = q.value(2).toString();
+        alt.state        = q.value(3).toInt();
+        alt.quality      = q.value(4).toString();
+        alt.audioLang    = q.value(5).toString();
+        alt.subLang      = q.value(6).toString();
+        alt.gid          = q.value(7).toInt();
+        alt.groupName    = q.value(8).toString();
+        alt.fileSize     = q.value(9).toLongLong();
+        alt.videoBitrate = q.value(10).toInt();
+        alt.resolution   = q.value(11).toString();
+        alt.videoCodec   = q.value(12).toString();
+        alt.length       = q.value(13).toLongLong();
+
+        // Q12/Q16/Q39/Q43: highest-rated under a lock uses subtitle
+        // preference rank first, then audio preference rank, then the
+        // composite technical quality score.
+        alt.subtitleRank = preferredLanguageRank(alt.subLang, m_sessionManager.m_preferredSubList);
+        alt.audioRank    = preferredLanguageRank(alt.audioLang, m_sessionManager.m_preferredAudioList);
+        if (alt.subtitleRank > 0 && alt.audioRank > 0) {
+            alt.languageTier = 3;  // both subtitle and audio match
+        } else if (alt.subtitleRank > 0) {
+            alt.languageTier = 2;  // subtitle only
+        } else if (alt.audioRank > 0) {
+            alt.languageTier = 1;  // audio only
+        } else {
+            alt.languageTier = 0;
+        }
+        alt.compositeQuality = computeCompositeQuality(alt);
         m_episodeAlternatives[q.value(1).toInt()].append(alt);
     }
 
@@ -180,6 +228,103 @@ void HybridDeletionClassifier::refreshCaches() const
             }
         }
     }
+}
+
+int HybridDeletionClassifier::preferredLanguageRank(
+        const QString &langValue, const QStringList &prefList) const
+{
+    if (langValue.trimmed().isEmpty() || prefList.isEmpty()) {
+        return 0;
+    }
+    const QStringList fileLangs =
+        langValue.toLower().trimmed().split('\'', Qt::SkipEmptyParts);
+    int bestIndex = -1;
+    for (const QString &rawLang : fileLangs) {
+        const QString lang = rawLang.trimmed();
+        if (lang.isEmpty()) continue;
+        for (int i = 0; i < prefList.size(); ++i) {
+            if (lang == prefList.at(i).trimmed()) {
+                if (bestIndex < 0 || i < bestIndex) bestIndex = i;
+                break;
+            }
+        }
+    }
+    if (bestIndex < 0) return 0;
+    return prefList.size() - bestIndex;
+}
+
+double HybridDeletionClassifier::computeCompositeQuality(
+        const EpisodeAlternative &alt) const
+{
+    const double megapixels = qMax(0.0, m_sessionManager.getResolutionMegapixels(alt.resolution));
+    const double resolutionScore = std::log2(1.0 + megapixels);
+
+    const double codecScore = codecGenerationScore(alt.videoCodec);
+
+    double actualMbps = 0.0;
+    if (alt.videoBitrate > 0) {
+        actualMbps = alt.videoBitrate / 1000.0;
+    } else if (alt.fileSize > 0 && alt.length > 0) {
+        actualMbps = (static_cast<double>(alt.fileSize) * 8.0 / alt.length) / 1000000.0;
+    }
+    const double resolutionScale = megapixels / 2.07;
+    const double codecEfficiency = m_sessionManager.getCodecEfficiency(alt.videoCodec);
+    const double expectedMbps = m_preferredBitrate * resolutionScale * codecEfficiency;
+    const double bitrateNorm = (actualMbps > 0.0 && expectedMbps > 0.0)
+        ? qMin(2.0, actualMbps / expectedMbps)
+        : 0.0;
+
+    const int rank = qualityScore(alt.quality);
+    // Unknown AniDB quality is neutral (medium-like) rather than treated as
+    // proof that the file is worse than a known-quality duplicate.
+    const double qualityComponent = (rank >= 0 ? rank : 3) * 0.5;
+
+    return resolutionScore + codecScore * 0.5 + bitrateNorm + qualityComponent;
+}
+
+bool HybridDeletionClassifier::isHigherRatedAlternative(
+        const EpisodeAlternative &lhs, const EpisodeAlternative &rhs) const
+{
+    if (lhs.languageTier != rhs.languageTier) {
+        return lhs.languageTier > rhs.languageTier;
+    }
+    if (lhs.subtitleRank != rhs.subtitleRank) {
+        return lhs.subtitleRank > rhs.subtitleRank;
+    }
+    if (lhs.audioRank != rhs.audioRank) {
+        return lhs.audioRank > rhs.audioRank;
+    }
+    if (std::abs(lhs.compositeQuality - rhs.compositeQuality) > 1e-9) {
+        return lhs.compositeQuality > rhs.compositeQuality;
+    }
+    // Same quality: keep the smaller file (prefer deleting the larger copy).
+    if (lhs.fileSize != rhs.fileSize) {
+        return lhs.fileSize < rhs.fileSize;
+    }
+    return lhs.lid < rhs.lid;
+}
+
+bool HybridDeletionClassifier::isHighestRatedForEpisode(int lid, int eid) const
+{
+    const auto it = m_episodeAlternatives.constFind(eid);
+    if (it == m_episodeAlternatives.constEnd() || it.value().isEmpty()) {
+        // Fail safe: if the active file set cannot be determined, keep locked
+        // files protected rather than risking deletion of the last copy.
+        return true;
+    }
+    const QList<EpisodeAlternative> &alts = it.value();
+    const EpisodeAlternative *best = nullptr;
+    bool foundCurrent = false;
+    for (const EpisodeAlternative &alt : alts) {
+        if (alt.lid == lid) foundCurrent = true;
+        if (!best || isHigherRatedAlternative(alt, *best)) {
+            best = &alt;
+        }
+    }
+    if (!foundCurrent || !best) {
+        return true;
+    }
+    return best->lid == lid;
 }
 
 DeletionCandidate HybridDeletionClassifier::classify(int lid) const
@@ -317,13 +462,18 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     const bool animeLocked = m_lockManager.isAnimeLocked(c.aid);
     const bool episodeLocked = m_lockManager.isEpisodeLocked(c.eid);
     if (deletionLocked > 0 || animeLocked || episodeLocked) {
-        c.tier   = DeletionTier::PROTECTED;
-        c.locked = true;
-        const bool reasonIsAnime = animeLocked || (!episodeLocked && deletionLocked == 2);
-        c.reason = reasonIsAnime
-                   ? "Anime locked (highest rated kept)"
-                   : "Episode locked (highest rated kept)";
-        return c;
+        // A lock keeps exactly one file per locked episode: its highest-rated
+        // local file. Lower-rated duplicates remain eligible for the normal
+        // procedural/learned deletion tiers.
+        if (isHighestRatedForEpisode(lid, c.eid)) {
+            c.tier   = DeletionTier::PROTECTED;
+            c.locked = true;
+            const bool reasonIsAnime = animeLocked || (!episodeLocked && deletionLocked == 2);
+            c.reason = reasonIsAnime
+                       ? "Anime locked (highest rated kept)"
+                       : "Episode locked (highest rated kept)";
+            return c;
+        }
     }
 
     // Gap protection delegated to WatchSessionManager's existing wouldCreateGap logic

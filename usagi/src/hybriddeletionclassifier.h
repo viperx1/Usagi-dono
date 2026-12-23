@@ -6,6 +6,7 @@
 #include <QSet>
 #include <QList>
 #include <QPair>
+#include <QStringList>
 #include "deletioncandidate.h"
 #include "grouppreferencemanager.h"
 
@@ -17,7 +18,9 @@ class WatchSessionManager;
  * @brief Assigns a tier + score to a file using procedural rules
  *        (tiers 0-2) and learned weights (tier 3).
  *
- * Absolute protections (lock, gap) are checked first.
+ * Absolute protections (gap, and the highest-rated file of a locked
+ * episode/anime) are checked first. Lower-rated duplicates of a locked
+ * episode remain deletable.
  */
 class HybridDeletionClassifier : public QObject
 {
@@ -56,6 +59,15 @@ private:
         QString subLang;
         int gid = 0;
         QString groupName;
+        qint64 fileSize = 0;
+        int videoBitrate = 0;
+        QString resolution;
+        QString videoCodec;
+        qint64 length = 0;
+        int languageTier = 0;
+        int subtitleRank = 0;
+        int audioRank = 0;
+        double compositeQuality = 0.0;
     };
 
     DeletionCandidate classifyTier0(int lid, int eid, int state, int gid) const;
@@ -66,6 +78,11 @@ private:
                                                        const QString &groupName) const;
     bool isHigherPreferredGroup(int higherGid, int lowerGid) const;
     bool isPreferredOverAlternative(int ownGid, int altGid) const;
+    int preferredLanguageRank(const QString &langValue, const QStringList &prefList) const;
+    double computeCompositeQuality(const EpisodeAlternative &alt) const;
+    bool isHigherRatedAlternative(const EpisodeAlternative &lhs,
+                                  const EpisodeAlternative &rhs) const;
+    bool isHighestRatedForEpisode(int lid, int eid) const;
     struct WatchDistanceInfo {
         bool known = false;
         int distance = 0;
@@ -102,6 +119,7 @@ private:
 
     mutable GroupPreferenceManager m_groupPreferences;
     mutable QList<QPair<int, int>> m_groupPreferenceEdges; // higher_gid -> lower_gid
+    mutable double m_preferredBitrate = 3.5;
 };
 
 #endif // HYBRIDDELETIONCLASSIFIER_H

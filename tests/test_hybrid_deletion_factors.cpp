@@ -45,6 +45,9 @@ private slots:
     void testDeletedMylistStateIsNotTreatedAsLocalAlternative();
     void testAnimeLockProtectsLastRemainingFileWithStaleCache();
     void testEpisodeLockProtectsFileWithStaleCache();
+    void testLockedAnimeOffersLowerRatedDuplicate();
+    void testLockedEpisodeOffersDuplicateWithSameMetadata();
+    void testLockedEpisodeKeepsPreferredLanguageOverQuality();
     void testQualityComparisonUsesOrderedQualityRank();
     void testMissingQualityIsNotLowerQualityDuplicate();
     void testCandidateDisplayMetadataUsesTitleFallback();
@@ -704,6 +707,97 @@ void TestHybridDeletionFactors::testEpisodeLockProtectsFileWithStaleCache()
     QCOMPARE(candidate.tier, static_cast<int>(DeletionTier::PROTECTED));
     QVERIFY(candidate.locked);
     QVERIFY(candidate.reason.contains("Episode locked"));
+}
+
+void TestHybridDeletionFactors::testLockedAnimeOffersLowerRatedDuplicate()
+{
+    insertAnime(77, 12);
+    insertFile(1, 77, 771, 1021, 200LL * 1024 * 1024, "/test/locked-best.mkv", 1,
+               8000, "1920x1080", "H.264", 1200);
+    insertFile(2, 77, 771, 1022, 200LL * 1024 * 1024, "/test/locked-dup.mkv", 1,
+               1500, "1280x720", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid = 1021"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'low' WHERE fid = 1022"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (77, NULL, 1)"));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate best = classifier.classify(1);
+    QCOMPARE(best.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(best.locked);
+
+    const DeletionCandidate duplicate = classifier.classify(2);
+    QVERIFY(!duplicate.locked);
+    QCOMPARE(duplicate.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(duplicate.replacementLid, 1);
+}
+
+void TestHybridDeletionFactors::testLockedEpisodeOffersDuplicateWithSameMetadata()
+{
+    insertAnime(78, 12);
+    insertFile(1, 78, 781, 1031, 200LL * 1024 * 1024, "/test/locked-same-a.mkv", 1,
+               4000, "1920x1080", "H.264", 1200);
+    insertFile(2, 78, 781, 1032, 200LL * 1024 * 1024, "/test/locked-same-b.mkv", 1,
+               4000, "1920x1080", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid IN (1031, 1032)"));
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (NULL, 781, 1)"));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate kept = classifier.classify(1);
+    QCOMPARE(kept.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(kept.locked);
+
+    const DeletionCandidate duplicate = classifier.classify(2);
+    QVERIFY(!duplicate.locked);
+    QCOMPARE(duplicate.tier, static_cast<int>(DeletionTier::LEARNED_PREFERENCE));
+}
+
+void TestHybridDeletionFactors::testLockedEpisodeKeepsPreferredLanguageOverQuality()
+{
+    insertAnime(79, 12);
+    // Higher technical quality, but only audio matches the preference.
+    insertFile(1, 79, 791, 1041, 300LL * 1024 * 1024, "/test/locked-lang-high.mkv", 1,
+               8000, "1920x1080", "H.264", 1200);
+    // Lower technical quality, but matches both preferred audio and subtitle.
+    insertFile(2, 79, 791, 1042, 100LL * 1024 * 1024, "/test/locked-lang-low.mkv", 1,
+               1000, "640x480", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("INSERT INTO settings (name, value) VALUES ('preferredAudioLanguages', 'japanese')"));
+    QVERIFY(q.exec("INSERT INTO settings (name, value) VALUES ('preferredSubtitleLanguages', 'english')"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', lang_dub = 'japanese', lang_sub = '' WHERE fid = 1041"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'low', lang_dub = 'japanese', lang_sub = 'english' WHERE fid = 1042"));
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (79, NULL, 1)"));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate lowButMatching = classifier.classify(2);
+    QCOMPARE(lowButMatching.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(lowButMatching.locked);
+
+    const DeletionCandidate highButAudioOnly = classifier.classify(1);
+    QVERIFY(!highButAudioOnly.locked);
+    QVERIFY(highButAudioOnly.tier != static_cast<int>(DeletionTier::PROTECTED));
+
+    QVERIFY(q.exec("DELETE FROM settings WHERE name IN ('preferredAudioLanguages', 'preferredSubtitleLanguages')"));
 }
 
 void TestHybridDeletionFactors::testQualityComparisonUsesOrderedQualityRank()
