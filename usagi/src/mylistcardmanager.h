@@ -3,9 +3,11 @@
 
 #include <QObject>
 #include <QMap>
+#include <QHash>
 #include <QSet>
 #include <QMutex>
 #include <QWaitCondition>
+#include <QPointer>
 #include <QTimer>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
@@ -375,6 +377,10 @@ private:
 
     // Connect the manager-side handlers shared by tracked and standalone cards
     void connectCardSignals(AnimeCard *card);
+
+    // Standalone deletion-tab card instances (same anime data, separate widgets)
+    void registerStandaloneCard(int aid, AnimeCard *card);
+    QList<AnimeCard*> standaloneCardsFor(int aid);
     
     // Request missing anime metadata
     void requestAnimeMetadata(int aid, const QString& reason = QString(), bool force = false);
@@ -404,6 +410,9 @@ private:
     
     // Card cache indexed by anime ID
     QMap<int, AnimeCard*> m_cards;
+
+    // Deletion-tab standalone card instances (owned by CurrentChoiceWidget)
+    QHash<int, QList<QPointer<AnimeCard>>> m_standaloneCards;
     
     // Comprehensive card creation data cache - contains ALL data needed for card creation
     // This is populated once before any cards are created

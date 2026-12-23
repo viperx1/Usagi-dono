@@ -49,6 +49,7 @@ private slots:
     void testStaleDeletedEpisodesHiddenAndCacheRefreshed();
     void testContextMenuPopupDoesNotBlockCardDeletion();
     void testVirtualFlowRefreshVisibleRange();
+    void testStandaloneCardTracksHideAndUpdates();
     void testCardCaching();
     void testIndividualUpdate();
     void testBatchUpdates();
@@ -534,6 +535,49 @@ void TestMyListCardManager::testVirtualFlowRefreshVisibleRange()
     QCoreApplication::processEvents();
     qDebug() << "created during refresh hidden" << created;
     QVERIFY(created < 100);
+}
+
+void TestMyListCardManager::testStandaloneCardTracksHideAndUpdates()
+{
+    insertTestAnime(2, "Original Title");
+    insertTestEpisode(2, 2, "Episode 1", "1");
+    insertTestMylistEntry(2, 2, 2);
+
+    QList<int> aids{2};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+
+    AnimeCard *tracked = manager->createCard(2);
+    AnimeCard *standalone = manager->createStandaloneCard(2, container);
+    QVERIFY(tracked != nullptr);
+    QVERIFY(standalone != nullptr);
+    QVERIFY(!tracked->isHidden());
+    QVERIFY(!standalone->isHidden());
+
+    // Hiding from the deletion-tab card must update both the tracked card and
+    // every standalone card showing the same anime.
+    manager->onHideCardRequested(2);
+    QVERIFY(tracked->isHidden());
+    QVERIFY(standalone->isHidden());
+
+    AnimeCard *recreated = manager->createStandaloneCard(2, container);
+    QVERIFY(recreated != nullptr);
+    QVERIFY(recreated->isHidden());
+
+    manager->onHideCardRequested(2);
+    QVERIFY(!tracked->isHidden());
+    QVERIFY(!standalone->isHidden());
+    QVERIFY(!recreated->isHidden());
+
+    // Metadata refreshes applied through the normal tracked-card update path
+    // must also refresh the standalone deletion-tab card.
+    QSqlQuery q(db);
+    QVERIFY(q.exec("UPDATE anime SET nameromaji = 'Updated Title' WHERE aid = 2"));
+    manager->onAnimeUpdated(2);
+    QTest::qWait(100);
+    QCoreApplication::processEvents();
+    QCOMPARE(standalone->getAnimeTitle(), QString("Updated Title"));
+    QCOMPARE(recreated->getAnimeTitle(), QString("Updated Title"));
 }
 
 void TestMyListCardManager::testCardCaching()

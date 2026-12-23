@@ -1781,10 +1781,45 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
     card->setStatistics(data.stats.normalEpisodes(), totalNormal,
                         data.stats.normalViewed(), data.stats.otherEpisodes(), data.stats.otherViewed());
 
+    registerStandaloneCard(aid, card);
     connectCardSignals(card);
     emit cardCreated(aid, card);
 
     return card;
+}
+
+void MyListCardManager::registerStandaloneCard(int aid, AnimeCard *card)
+{
+    if (!card) {
+        return;
+    }
+    QMutexLocker locker(&m_mutex);
+    QList<QPointer<AnimeCard>> &list = m_standaloneCards[aid];
+    list.removeAll(QPointer<AnimeCard>(nullptr));
+    list.append(QPointer<AnimeCard>(card));
+}
+
+QList<AnimeCard*> MyListCardManager::standaloneCardsFor(int aid)
+{
+    QList<AnimeCard*> result;
+    QMutexLocker locker(&m_mutex);
+    auto it = m_standaloneCards.find(aid);
+    if (it == m_standaloneCards.end()) {
+        return result;
+    }
+    QList<QPointer<AnimeCard>> live;
+    for (const QPointer<AnimeCard> &ptr : std::as_const(it.value())) {
+        if (!ptr.isNull()) {
+            live.append(ptr);
+            result.append(ptr.data());
+        }
+    }
+    if (live.isEmpty()) {
+        m_standaloneCards.erase(it);
+    } else {
+        it.value() = live;
+    }
+    return result;
 }
 
 void MyListCardManager::connectCardSignals(AnimeCard *card)
@@ -1812,21 +1847,27 @@ void MyListCardManager::updateCardFromDatabase(int aid)
 {
     const MainThreadPhaseGuard phaseGuard(
         QStringLiteral("MyListCardManager::updateCardFromDatabase(%1)").arg(aid));
-    QMutexLocker locker(&m_mutex);
-    AnimeCard *card = m_cards.value(aid, nullptr);
-    locker.unlock();
-    
-    if (!card) {
+
+    QList<AnimeCard*> targetCards;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (AnimeCard *tracked = m_cards.value(aid, nullptr)) {
+            targetCards.append(tracked);
+        }
+    }
+    targetCards.append(standaloneCardsFor(aid));
+
+    if (targetCards.isEmpty()) {
         LOG(QString("[MyListCardManager] Card not found for update aid=%1").arg(aid));
         return;
     }
-    
+
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isOpen()) {
         LOG("[MyListCardManager] Database not open");
         return;
     }
-    
+
     // Query updated anime data
     QSqlQuery q(db);
     q.prepare(QString("SELECT a.nameromaji, a.nameenglish, "
@@ -1836,13 +1877,13 @@ void MyListCardManager::updateCardFromDatabase(int aid)
                       "FROM anime a "
                       "WHERE a.aid = ?").arg(kPreferredAnimeTitleSql));
     q.addBindValue(aid);
-    
+
     if (!q.exec() || !q.next()) {
         LOG(QString("[MyListCardManager] Failed to query anime for update aid=%1: %2")
             .arg(aid).arg(q.lastError().text()));
         return;
     }
-    
+
     QString animeName = q.value(0).toString();
     QString animeNameEnglish = q.value(1).toString();
     QString animeTitle = q.value(2).toString();
@@ -1857,35 +1898,17 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     QString tagNameList = q.value(11).toString();
     QString tagIdList = q.value(12).toString();
     QString tagWeightList = q.value(13).toString();
-    
+
     // Update anime name using helper
     animeName = determineAnimeName(animeName, animeNameEnglish, animeTitle, aid);
-    if (!animeName.isEmpty()) {
-        card->setAnimeTitle(animeName);
-    }
-    
-    // Update type
-    if (!typeName.isEmpty()) {
-        card->setAnimeType(typeName);
-    }
-    
-    // Update aired dates using helper
-    if (!startDate.isEmpty()) {
-        aired airedDates(startDate, endDate);
-        card->setAired(airedDates);
-    }
-    
-    // Update tags using helper (handles category fallback)
-    QList<AnimeCard::TagInfo> tags = getTagsOrCategoryFallback(tagNameList, tagIdList, tagWeightList, category);
-    if (!tags.isEmpty()) {
-        card->setTags(tags);
-    }
-    
-    // Update rating
-    if (!rating.isEmpty()) {
-        card->setRating(rating);
-    }
-    
+    QList<AnimeCard::TagInfo> tags =
+        getTagsOrCategoryFallback(tagNameList, tagIdList, tagWeightList, category);
+    QPixmap poster;
+    const bool hasPoster = !posterData.isEmpty() && poster.loadFromData(posterData);
+    const QList<EpisodeCacheEntry> episodes = queryAndCacheEpisodesForAnime(aid);
+    AnimeStats stats = calculateStatistics(aid);
+    const int totalNormalEpisodes = (eps > 0) ? eps : stats.normalEpisodes();
+
     // Keep the lazy poster cache in sync with the fresh database value
     {
         QMutexLocker locker(&m_mutex);
@@ -1896,27 +1919,47 @@ void MyListCardManager::updateCardFromDatabase(int aid)
         }
     }
 
-    // Update poster if available
-    if (!posterData.isEmpty()) {
-        QPixmap poster;
-        if (poster.loadFromData(posterData)) {
-            card->setPoster(poster);
+    bool shouldDownloadPoster = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (posterData.isEmpty() && !picname.isEmpty() && !m_animePicnames.contains(aid)) {
+            m_animePicnames[aid] = picname;
+            shouldDownloadPoster = true;
         }
-    } else if (!picname.isEmpty() && !m_animePicnames.contains(aid)) {
-        m_animePicnames[aid] = picname;
+    }
+    if (shouldDownloadPoster) {
         downloadPoster(aid, picname);
     }
-    
-    // Reload episodes
-    card->clearEpisodes();
-    loadEpisodesForCard(card, aid);
-    
-    // Recalculate and update statistics
-    AnimeStats stats = calculateStatistics(aid);
-    int totalNormalEpisodes = (eps > 0) ? eps : stats.normalEpisodes();
-    card->setStatistics(stats.normalEpisodes(), totalNormalEpisodes,
-                       stats.normalViewed(), stats.otherEpisodes(), stats.otherViewed());
-    
+
+    for (AnimeCard *card : std::as_const(targetCards)) {
+        if (!card) {
+            continue;
+        }
+        if (!animeName.isEmpty()) {
+            card->setAnimeTitle(animeName);
+        }
+        if (!typeName.isEmpty()) {
+            card->setAnimeType(typeName);
+        }
+        if (!startDate.isEmpty()) {
+            aired airedDates(startDate, endDate);
+            card->setAired(airedDates);
+        }
+        if (!tags.isEmpty()) {
+            card->setTags(tags);
+        }
+        if (!rating.isEmpty()) {
+            card->setRating(rating);
+        }
+        if (hasPoster) {
+            card->setPoster(poster);
+        }
+        card->clearEpisodes();
+        loadEpisodesForCardFromCache(card, aid, episodes);
+        card->setStatistics(stats.normalEpisodes(), totalNormalEpisodes,
+                           stats.normalViewed(), stats.otherEpisodes(), stats.otherViewed());
+    }
+
     emit cardUpdated(aid);
     emit cardNeedsSorting(aid);
 }
@@ -2814,35 +2857,81 @@ void MyListCardManager::buildChainsFromCache()
 void MyListCardManager::onHideCardRequested(int aid)
 {
     LOG(QString("[MyListCardManager] Hide card requested for anime %1").arg(aid));
-    
-    QMutexLocker locker(&m_mutex);
-    AnimeCard *card = m_cards.value(aid, nullptr);
-    
-    if (!card) {
-        LOG(QString("[MyListCardManager] Card not found for hide request aid=%1").arg(aid));
-        return;
+
+    AnimeCard *trackedCard = nullptr;
+    QList<AnimeCard*> standaloneCards;
+    bool isHidden = false;
+    bool haveHiddenState = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        trackedCard = m_cards.value(aid, nullptr);
+        if (trackedCard) {
+            isHidden = trackedCard->isHidden();
+            haveHiddenState = true;
+        }
+        auto cacheIt = m_cardCreationDataCache.find(aid);
+        if (cacheIt != m_cardCreationDataCache.end()) {
+            if (!haveHiddenState) {
+                isHidden = cacheIt->isHidden;
+                haveHiddenState = true;
+            }
+        }
+        auto standaloneIt = m_standaloneCards.find(aid);
+        if (standaloneIt != m_standaloneCards.end()) {
+            QList<QPointer<AnimeCard>> live;
+            for (const QPointer<AnimeCard> &ptr : std::as_const(standaloneIt.value())) {
+                if (!ptr.isNull()) {
+                    live.append(ptr);
+                    standaloneCards.append(ptr.data());
+                }
+            }
+            if (live.isEmpty()) {
+                m_standaloneCards.erase(standaloneIt);
+            } else {
+                standaloneIt.value() = live;
+            }
+        }
     }
-    
-    // Toggle hidden state
-    bool isHidden = card->isHidden();
-    card->setHidden(!isHidden);
-    
-    // Update database to persist hidden state
-    locker.unlock();
-    
+
+    if (!haveHiddenState) {
+        QSqlDatabase db = QSqlDatabase::database();
+        if (db.isOpen()) {
+            QSqlQuery q(db);
+            q.prepare("SELECT hidden FROM anime WHERE aid = ?");
+            q.addBindValue(aid);
+            if (q.exec() && q.next()) {
+                isHidden = q.value(0).toInt() != 0;
+            }
+        }
+    }
+
+    const bool newHidden = !isHidden;
+    if (trackedCard) {
+        trackedCard->setHidden(newHidden);
+    }
+    for (AnimeCard *card : std::as_const(standaloneCards)) {
+        card->setHidden(newHidden);
+    }
+    {
+        QMutexLocker locker(&m_mutex);
+        auto it = m_cardCreationDataCache.find(aid);
+        if (it != m_cardCreationDataCache.end()) {
+            it->isHidden = newHidden;
+        }
+    }
+
     QSqlDatabase db = QSqlDatabase::database();
     if (db.isOpen()) {
         QSqlQuery q(db);
-        
         // Update hidden state
         q.prepare("UPDATE anime SET hidden = ? WHERE aid = ?");
-        q.addBindValue(!isHidden ? 1 : 0);
+        q.addBindValue(newHidden ? 1 : 0);
         q.addBindValue(aid);
         if (!q.exec()) {
             LOG(QString("[MyListCardManager] Failed to update hidden state for aid=%1: %2")
                 .arg(aid).arg(q.lastError().text()));
         } else {
-            LOG(QString("[MyListCardManager] Updated hidden state for aid=%1 to %2").arg(aid).arg(!isHidden));
+            LOG(QString("[MyListCardManager] Updated hidden state for aid=%1 to %2").arg(aid).arg(newHidden));
             // Trigger card sorting/repositioning
             emit cardNeedsSorting(aid);
         }
