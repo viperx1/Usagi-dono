@@ -553,6 +553,8 @@ void TestMyListCardManager::testStandaloneCardTracksHideAndUpdates()
     QVERIFY(standalone != nullptr);
     QVERIFY(!tracked->isHidden());
     QVERIFY(!standalone->isHidden());
+    QVERIFY(tracked->needsFetch());
+    QVERIFY(standalone->needsFetch());
 
     // Hiding from the deletion-tab card must update both the tracked card and
     // every standalone card showing the same anime.

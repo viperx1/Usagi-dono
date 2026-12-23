@@ -1391,83 +1391,91 @@ void MyListCardManager::onFetchDataRequested(int aid)
 void MyListCardManager::onPosterDownloadFinished(QNetworkReply *reply)
 {
     // Get the anime ID for this download
-    QMutexLocker locker(&m_mutex);
-    
-    if (!m_posterDownloadRequests.contains(reply)) {
-        reply->deleteLater();
-        return;
+    int aid = -1;
+    AnimeCard *trackedCard = nullptr;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (!m_posterDownloadRequests.contains(reply)) {
+            reply->deleteLater();
+            return;
+        }
+        aid = m_posterDownloadRequests.take(reply);
+        trackedCard = m_cards.value(aid, nullptr);
     }
-    
-    int aid = m_posterDownloadRequests.take(reply);
-    AnimeCard *card = m_cards.value(aid, nullptr);
-    
-    locker.unlock();
-    
-    if (!card) {
-        LOG(QString("[MyListCardManager] Card not found for poster download aid=%1").arg(aid));
-        reply->deleteLater();
-        return;
-    }
-    
+    const QList<AnimeCard*> standaloneCards = standaloneCardsFor(aid);
+
     if (reply->error() != QNetworkReply::NoError) {
         LOG(QString("[MyListCardManager] Poster download error for aid=%1: %2")
             .arg(aid).arg(reply->errorString()));
         reply->deleteLater();
         return;
     }
-    
-    QByteArray imageData = reply->readAll();
+
+    const QByteArray imageData = reply->readAll();
     reply->deleteLater();
-    
+
     if (imageData.isEmpty()) {
         LOG(QString("[MyListCardManager] Empty poster data for aid=%1").arg(aid));
         return;
     }
-    
-    // Load and set poster
+
     QPixmap poster;
-    if (poster.loadFromData(imageData)) {
-        card->setPoster(poster);
-        
-        // Remove from tracking
+    if (!poster.loadFromData(imageData)) {
+        LOG(QString("[MyListCardManager] Failed to load poster image for aid=%1").arg(aid));
+        return;
+    }
+
+    QList<AnimeCard*> cards;
+    if (trackedCard) {
+        cards.append(trackedCard);
+    }
+    cards.append(standaloneCards);
+    for (AnimeCard *card : std::as_const(cards)) {
+        if (card) {
+            card->setPoster(poster);
+        }
+    }
+
+    bool stillNeedsData = false;
+    {
         QMutexLocker locker(&m_mutex);
         m_animeNeedingPoster.remove(aid);
-        
         // Hide warning if metadata is also no longer needed
-        bool stillNeedsData = m_animeNeedingMetadata.contains(aid);
-        locker.unlock();
-        
-        if (!stillNeedsData) {
-            card->setNeedsFetch(false);
-        }
-        
-        // Store in database for future use
-        QSqlDatabase db = QSqlDatabase::database();
-        if (db.isOpen()) {
-            QSqlQuery q(db);
-            q.prepare("UPDATE anime SET poster_image = ? WHERE aid = ?");
-            q.addBindValue(imageData);
-            q.addBindValue(aid);
-            if (!q.exec()) {
-                LOG(QString("[MyListCardManager] Failed to store poster for aid=%1: %2")
-                    .arg(aid).arg(q.lastError().text()));
-            }
-        }
-        // Keep the lazy poster cache in sync so recreated cards still show the poster
-        {
-            QMutexLocker locker(&m_mutex);
-            auto it = m_cardCreationDataCache.find(aid);
-            if (it != m_cardCreationDataCache.end()) {
-                it->posterData = imageData;
-                it->posterLoaded = true;
-            }
-        }
-        
-        emit cardUpdated(aid);
-        LOG(QString("[MyListCardManager] Updated poster for aid=%1").arg(aid));
-    } else {
-        LOG(QString("[MyListCardManager] Failed to load poster image for aid=%1").arg(aid));
+        stillNeedsData = m_animeNeedingMetadata.contains(aid);
     }
+    if (!stillNeedsData) {
+        for (AnimeCard *card : std::as_const(cards)) {
+            if (card) {
+                card->setNeedsFetch(false);
+            }
+        }
+    }
+
+    // Store in database for future use
+    QSqlDatabase db = QSqlDatabase::database();
+    if (db.isOpen()) {
+        QSqlQuery q(db);
+        q.prepare("UPDATE anime SET poster_image = ? WHERE aid = ?");
+        q.addBindValue(imageData);
+        q.addBindValue(aid);
+        if (!q.exec()) {
+            LOG(QString("[MyListCardManager] Failed to store poster for aid=%1: %2")
+                .arg(aid).arg(q.lastError().text()));
+        }
+    }
+    // Keep the lazy poster cache in sync so recreated cards still show the poster
+    {
+        QMutexLocker locker(&m_mutex);
+        auto it = m_cardCreationDataCache.find(aid);
+        if (it != m_cardCreationDataCache.end()) {
+            it->posterData = imageData;
+            it->posterLoaded = true;
+        }
+    }
+
+    emit cardUpdated(aid);
+    LOG(QString("[MyListCardManager] Updated poster for aid=%1 on %2 card(s)")
+        .arg(aid).arg(cards.size()));
 }
 
 void MyListCardManager::processBatchedUpdates()
@@ -1772,6 +1780,15 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
         QPixmap poster;
         if (poster.loadFromData(posterData))
             card->setPoster(poster);
+    } else {
+        QMutexLocker locker(&m_mutex);
+        if (!data.picname.isEmpty()) {
+            m_animePicnames[aid] = data.picname;
+            m_animeNeedingPoster.insert(aid);
+        } else {
+            m_animeNeedingPoster.insert(aid);
+            m_animeNeedingMetadata.insert(aid);
+        }
     }
 
     if (!data.episodes.isEmpty())
@@ -1780,6 +1797,16 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
     int totalNormal = data.eptotal > 0 ? data.eptotal : data.stats.normalEpisodes();
     card->setStatistics(data.stats.normalEpisodes(), totalNormal,
                         data.stats.normalViewed(), data.stats.otherEpisodes(), data.stats.otherViewed());
+
+    bool needsFetch = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        needsFetch = m_animeNeedingMetadata.contains(aid)
+                  || m_animeNeedingPoster.contains(aid);
+    }
+    if (needsFetch) {
+        card->setNeedsFetch(true);
+    }
 
     registerStandaloneCard(aid, card);
     connectCardSignals(card);

@@ -86,6 +86,7 @@ public slots:
     void setPoster(const QPixmap& pixmap);
     void setRating(const QString& rating);
     void setNeedsFetch(bool needsFetch);
+    bool needsFetch() const { return m_needsFetch; }
     void setTags(const QList<AnimeCard::TagInfo>& tags);
     void addEpisode(const AnimeCard::EpisodeInfo& episode);
     void clearEpisodes();
