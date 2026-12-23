@@ -40,6 +40,7 @@ private slots:
     void testCardCreation();
     void testStandaloneCardSignals();
     void testMissingRomajiTitleFallsBackToAvailableTitle();
+    void testLockMarksSurviveTitleAndEpisodeRefresh();
     void testStaleDeletedEpisodesHiddenAndCacheRefreshed();
     void testContextMenuPopupDoesNotBlockCardDeletion();
     void testCardCaching();
@@ -323,6 +324,60 @@ void TestMyListCardManager::testMissingRomajiTitleFallsBackToAvailableTitle()
     AnimeCard *card = manager->createStandaloneCard(19716, container);
     QVERIFY(card != nullptr);
     QCOMPARE(card->getAnimeTitle(), QString("Fangkai Nage Nuwu (2026)"));
+}
+
+void TestMyListCardManager::testLockMarksSurviveTitleAndEpisodeRefresh()
+{
+    const QString lockPrefix = QString::fromUtf8("\xF0\x9F\x94\x92 ");
+    const QString lockTitle = lockPrefix + QStringLiteral("Locked Title");
+
+    AnimeCard card;
+    card.setAnimeTitle(QStringLiteral("Original Title"));
+    card.setAnimeLocked(true);
+
+    auto hasLabelText = [&card](const QString &expected) {
+        const QList<QLabel*> labels = card.findChildren<QLabel*>();
+        for (QLabel *label : labels) {
+            if (label->text() == expected) return true;
+        }
+        return false;
+    };
+    QVERIFY(hasLabelText(lockPrefix + QStringLiteral("Original Title")));
+
+    // A metadata refresh updates the title; the lock mark must stay.
+    card.setAnimeTitle(QStringLiteral("Locked Title"));
+    QVERIFY(hasLabelText(lockTitle));
+
+    // Unlock removes the title mark.
+    card.setAnimeLocked(false);
+    QVERIFY(hasLabelText(QStringLiteral("Locked Title")));
+
+    AnimeCard::EpisodeInfo episode;
+    episode.setEid(4242);
+    episode.setEpisodeNumber(epno(QStringLiteral("1")));
+    episode.setEpisodeTitle(QStringLiteral("Episode One"));
+
+    // Episode rows must retain the lock mark after an episode refresh
+    // (clearEpisodes + re-add), as performed by updateCardFromDatabase().
+    card.setEpisodeLocked(4242, true);
+    card.addEpisode(episode);
+    card.clearEpisodes();
+    card.addEpisode(episode);
+
+    QTreeWidget *tree = card.findChild<QTreeWidget*>();
+    QVERIFY(tree != nullptr);
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    QVERIFY(tree->topLevelItem(0)->text(2).startsWith(lockPrefix));
+
+    // An anime-level lock also marks newly/refreshed episode rows.
+    card.setAnimeLocked(true);
+    QVERIFY(tree->topLevelItem(0)->text(2).startsWith(lockPrefix));
+    card.setEpisodeLocked(4242, false);
+    card.clearEpisodes();
+    card.addEpisode(episode);
+    QVERIFY(tree->topLevelItem(0)->text(2).startsWith(lockPrefix));
+    card.setAnimeLocked(false);
+    QVERIFY(!tree->topLevelItem(0)->text(2).startsWith(lockPrefix));
 }
 
 void TestMyListCardManager::testStaleDeletedEpisodesHiddenAndCacheRefreshed()

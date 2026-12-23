@@ -321,7 +321,13 @@ void AnimeCard::setAnimeId(int aid)
 void AnimeCard::setAnimeTitle(const QString& title)
 {
     m_animeTitle = title;
-    m_titleLabel->setText(title);
+    if (m_titleLabel) {
+        if (m_isAnimeLocked) {
+            m_titleLabel->setText(QString::fromUtf8("\xF0\x9F\x94\x92 ") + m_animeTitle);
+        } else {
+            m_titleLabel->setText(m_animeTitle);
+        }
+    }
 }
 
 void AnimeCard::setAnimeType(const QString& type)
@@ -495,7 +501,11 @@ void AnimeCard::addEpisode(const EpisodeInfo& episode)
     }
     
     // Column 2: Episode info
-    episodeItem->setText(2, episodeText);
+    if (m_isAnimeLocked || (episode.eid() > 0 && m_lockedEpisodeIds.contains(episode.eid()))) {
+        episodeItem->setText(2, QString::fromUtf8("\xF0\x9F\x94\x92 ") + episodeText);
+    } else {
+        episodeItem->setText(2, episodeText);
+    }
     episodeItem->setData(2, Qt::UserRole + 1, episode.eid());
     
     // Add file children
