@@ -46,6 +46,7 @@ private slots:
     void testAnimeLockProtectsLastRemainingFileWithStaleCache();
     void testEpisodeLockProtectsFileWithStaleCache();
     void testLockedAnimeOffersLowerRatedDuplicate();
+    void testLockedAnimeKeepsPreferredGroupOverLowerGroup();
     void testLockedAnimeOffersUnviewedDuplicate();
     void testLockedEpisodeOffersDuplicateWithSameMetadata();
     void testLockedEpisodeKeepsPreferredLanguageOverQuality();
@@ -738,6 +739,46 @@ void TestHybridDeletionFactors::testLockedAnimeOffersLowerRatedDuplicate()
     QVERIFY(!duplicate.locked);
     QCOMPARE(duplicate.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
     QCOMPARE(duplicate.replacementLid, 1);
+}
+
+void TestHybridDeletionFactors::testLockedAnimeKeepsPreferredGroupOverLowerGroup()
+{
+    insertAnime(84, 12);
+    insertFile(1, 84, 841, 1061, 250LL * 1024 * 1024, "/test/locked-pref-group.mkv", 1,
+               1000, "1280x720", "H.264", 1200);
+    insertFile(2, 84, 841, 1062, 200LL * 1024 * 1024, "/test/locked-lower-group.mkv", 1,
+               8000, "1920x1080", "H.265", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (10, 'Preferred')"));
+    QVERIFY(q.exec("INSERT INTO `group` (gid, name) VALUES (20, 'Lower')"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'low', gid = 10 WHERE fid = 1061"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', gid = 20 WHERE fid = 1062"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (84, NULL, 1)"));
+
+    GroupPreferenceManager prefs;
+    prefs.ensureTablesExist();
+    prefs.clearPreferences();
+    QVERIFY(prefs.recordPreference(10, 20));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate preferred = classifier.classify(1);
+    QCOMPARE(preferred.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(preferred.locked);
+
+    const DeletionCandidate lower = classifier.classify(2);
+    QVERIFY(!lower.locked);
+    QCOMPARE(lower.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(lower.replacementLid, 1);
+    QVERIFY(lower.reason.contains("Preferred"));
+    QVERIFY(lower.reason.contains("Lower"));
+    prefs.clearPreferences();
 }
 
 void TestHybridDeletionFactors::testLockedAnimeOffersUnviewedDuplicate()

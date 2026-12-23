@@ -285,6 +285,16 @@ double HybridDeletionClassifier::computeCompositeQuality(
 bool HybridDeletionClassifier::isHigherRatedAlternative(
         const EpisodeAlternative &lhs, const EpisodeAlternative &rhs) const
 {
+    // Explicit user group preference always wins within an episode: a file
+    // from a preferred group must never become the deletable duplicate while
+    // a lower-preferred group's file is kept.
+    if (lhs.gid > 0 && rhs.gid > 0 && lhs.gid != rhs.gid) {
+        const bool lhsPreferred = isHigherPreferredGroup(lhs.gid, rhs.gid);
+        const bool rhsPreferred = isHigherPreferredGroup(rhs.gid, lhs.gid);
+        if (lhsPreferred != rhsPreferred) {
+            return lhsPreferred;
+        }
+    }
     if (lhs.languageTier != rhs.languageTier) {
         return lhs.languageTier > rhs.languageTier;
     }
