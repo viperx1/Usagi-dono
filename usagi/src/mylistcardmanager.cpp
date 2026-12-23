@@ -12,6 +12,8 @@
 #include <QElapsedTimer>
 #include <QDateTime>
 #include <QNetworkRequest>
+#include <QHash>
+#include <QSet>
 #include <algorithm>
 #include <numeric>
 #include <atomic>
@@ -149,24 +151,22 @@ void MyListCardManager::setAnimeIdList(const QList<int>& aids, bool chainModeEna
                 
                 // Filter chains to only include those with at least one anime from the input list
                 // IMPORTANT: Never modify m_chainList - it's the master list from cache
-                // Build a map of which chain each input anime belongs to
-                // This preserves the order of input anime
-                QMap<int, int> inputAidToChainIdx;
-                for (int aid : aids) {
-                    // Find which chain in m_chainList contains this anime
-                    for (int chainIdx = 0; chainIdx < m_chainList.size(); ++chainIdx) {
-                        if (m_chainList[chainIdx].contains(aid)) {
-                            inputAidToChainIdx[aid] = chainIdx;
-                            break;
-                        }
+                // Build a reverse map once so each input anime is O(1) instead of
+                // scanning every chain (O(aids * chains) blocked the UI for >10s
+                // when displaying all ~15k anime).
+                QHash<int, int> masterAidToChainIdx;
+                for (int chainIdx = 0; chainIdx < m_chainList.size(); ++chainIdx) {
+                    const QList<int> chainAids = m_chainList.at(chainIdx).getAnimeIds();
+                    for (int aid : chainAids) {
+                        masterAidToChainIdx.insert(aid, chainIdx);
                     }
                 }
-                
+
                 // Collect chains in the order they appear in the input list
                 // Use a set to avoid duplicate chains
                 QSet<int> includedChainIndices;
                 QList<AnimeChain> filteredChains;
-                
+
                 // Create relation lookup function for standalone chains
                 // NOTE: We're already holding m_mutex here, so we cannot call loadRelationDataForAnime
                 // (it would try to acquire the mutex again, causing a deadlock)
@@ -179,11 +179,12 @@ void MyListCardManager::setAnimeIdList(const QList<int>& aids, bool chainModeEna
                     }
                     return QPair<int,int>(0, 0);
                 };
-                
+
                 for (int aid : aids) {
-                    if (inputAidToChainIdx.contains(aid)) {
+                    auto chainIt = masterAidToChainIdx.constFind(aid);
+                    if (chainIt != masterAidToChainIdx.constEnd()) {
                         // Anime is in an existing chain - add that chain
-                        int chainIdx = inputAidToChainIdx[aid];
+                        int chainIdx = chainIt.value();
                         if (!includedChainIndices.contains(chainIdx)) {
                             includedChainIndices.insert(chainIdx);
                             filteredChains.append(m_chainList[chainIdx]);
@@ -196,23 +197,26 @@ void MyListCardManager::setAnimeIdList(const QList<int>& aids, bool chainModeEna
                         filteredChains.append(standaloneChain);
                     }
                 }
-                
+
                 // Build aid -> chain index map and collect all anime IDs from filtered chains
                 // Use filteredChains (local variable) - never modify m_chainList
                 // Store filtered chains (including standalone ones) for use by sortChains
                 m_displayedChains = filteredChains;
                 m_aidToChainIndex.clear();
                 finalAnimeIds.clear();
+                QSet<int> addedAids;
                 for (int i = 0; i < filteredChains.size(); ++i) {
-                    for (int aid : filteredChains[i].getAnimeIds()) {
+                    const QList<int> chainAids = filteredChains.at(i).getAnimeIds();
+                    for (int aid : chainAids) {
                         m_aidToChainIndex[aid] = i;
                         // Add all anime from chains (including expanded ones not in original aids list)
-                        if (!finalAnimeIds.contains(aid)) {
+                        if (!addedAids.contains(aid)) {
+                            addedAids.insert(aid);
                             finalAnimeIds.append(aid);
                         }
                     }
                 }
-                
+
                 LOG(QString("[MyListCardManager] Filtered to %1 chains containing %2 anime (preserving original %3 chains)")
                     .arg(filteredChains.size()).arg(finalAnimeIds.size()).arg(m_chainList.size()));
             }
@@ -664,21 +668,173 @@ void MyListCardManager::sortChains(AnimeChain::SortCriteria criteria, bool ascen
     LOG(QString("[MyListCardManager] Sorting chains by criteria %2, ascending=%3 (current ordered list has %4 anime)")
         .arg(static_cast<int>(criteria)).arg(ascending).arg(inputAnimeCount));
     
-    // Sort the displayed chains (includes both pre-built and standalone chains)
-    QList<AnimeChain> displayedChains = m_displayedChains;  // Work with a copy
-    
-    // Sort the displayed chains
-    std::sort(displayedChains.begin(), displayedChains.end(),
-              [this, criteria, ascending](const AnimeChain& a, const AnimeChain& b) {
-                  return a.compareWith(b, m_cardCreationDataCache, criteria, ascending) < 0;
+    // Precompute the sort keys once per chain. Calling compareWith() from the
+    // sort comparator performed repeated QMap lookups and hidden-chain scans
+    // for every comparison (~O(N log N) * chain scan), blocking the UI for
+    // over a second with thousands of chains.
+    struct ChainSortEntry {
+        AnimeChain chain;
+        int chainSize = 0;
+        int repAid = 0;
+        bool allHidden = true;
+        bool hasRepData = false;
+        QString title;
+        QString typeName;
+        QString startDate;
+        int episodeCount = 0;
+        double completion = 0.0;
+        qint64 lastPlayed = 0;
+        qint64 recentAirDate = 0;
+    };
+
+    QList<ChainSortEntry> entries;
+    entries.reserve(m_displayedChains.size());
+
+    for (const AnimeChain& chain : std::as_const(m_displayedChains)) {
+        ChainSortEntry entry;
+        entry.chain = chain;
+        const QList<int> chainAids = chain.getAnimeIds();
+        entry.chainSize = chainAids.size();
+        entry.repAid = chain.getRepresentativeAnimeId();
+
+        const auto repIt = m_cardCreationDataCache.constFind(entry.repAid);
+        entry.hasRepData = (repIt != m_cardCreationDataCache.constEnd());
+
+        bool allHidden = true;
+        qint64 maxNonHiddenAirDate = 0;
+        for (int aid : chainAids) {
+            const auto it = m_cardCreationDataCache.constFind(aid);
+            if (it == m_cardCreationDataCache.constEnd()) {
+                allHidden = false;
+                continue;
+            }
+            if (!it->isHidden) {
+                allHidden = false;
+                if (it->recentEpisodeAirDate > maxNonHiddenAirDate) {
+                    maxNonHiddenAirDate = it->recentEpisodeAirDate;
+                }
+            }
+        }
+        entry.allHidden = allHidden;
+
+        if (entry.hasRepData) {
+            const CardCreationData& data = repIt.value();
+            entry.title = data.animeTitle;
+            entry.typeName = data.typeName;
+            entry.startDate = data.startDate;
+            entry.episodeCount = data.stats.normalEpisodes() + data.stats.otherEpisodes();
+            const int total = entry.episodeCount;
+            const int viewed = data.stats.normalViewed() + data.stats.otherViewed();
+            entry.completion = (total > 0) ? static_cast<double>(viewed) / total : 0.0;
+            entry.lastPlayed = data.lastPlayed;
+            if (entry.allHidden || chainAids.isEmpty()) {
+                entry.recentAirDate = data.recentEpisodeAirDate;
+            } else {
+                entry.recentAirDate = maxNonHiddenAirDate;
+            }
+        } else {
+            entry.recentAirDate = 0;
+        }
+
+        entries.append(entry);
+    }
+
+    const qint64 currentTimestamp = QDateTime::currentSecsSinceEpoch();
+    std::sort(entries.begin(), entries.end(),
+              [&criteria, ascending, currentTimestamp](const ChainSortEntry& a, const ChainSortEntry& b) {
+                  // Hidden chains always sort to the end regardless of direction.
+                  if (a.allHidden != b.allHidden) {
+                      return b.allHidden;
+                  }
+
+                  int result = 0;
+                  if (!a.hasRepData || !b.hasRepData) {
+                      result = a.repAid - b.repAid;
+                  } else {
+                      switch (criteria) {
+                          case AnimeChain::SortCriteria::ByRepresentativeTitle:
+                              result = a.title.compare(b.title, Qt::CaseInsensitive);
+                              break;
+                          case AnimeChain::SortCriteria::ByRepresentativeDate:
+                              result = a.startDate.compare(b.startDate);
+                              break;
+                          case AnimeChain::SortCriteria::ByRepresentativeType:
+                              result = a.typeName.compare(b.typeName);
+                              break;
+                          case AnimeChain::SortCriteria::ByChainLength:
+                              result = a.chainSize - b.chainSize;
+                              break;
+                          case AnimeChain::SortCriteria::ByRepresentativeEpisodeCount:
+                              result = a.episodeCount - b.episodeCount;
+                              break;
+                          case AnimeChain::SortCriteria::ByRepresentativeCompletion: {
+                              const double diff = a.completion - b.completion;
+                              if (diff < -1e-9) result = -1;
+                              else if (diff > 1e-9) result = 1;
+                              else result = 0;
+                              break;
+                          }
+                          case AnimeChain::SortCriteria::ByRepresentativeLastPlayed: {
+                              if (a.lastPlayed == 0 && b.lastPlayed == 0) {
+                                  result = 0;
+                              } else if (a.lastPlayed == 0) {
+                                  result = ascending ? 1 : -1;
+                              } else if (b.lastPlayed == 0) {
+                                  result = ascending ? -1 : 1;
+                              } else if (a.lastPlayed < b.lastPlayed) {
+                                  result = -1;
+                              } else if (a.lastPlayed > b.lastPlayed) {
+                                  result = 1;
+                              } else {
+                                  result = 0;
+                              }
+                              break;
+                          }
+                          case AnimeChain::SortCriteria::ByRecentEpisodeAirDate: {
+                              const bool aNotYetAired =
+                                  (a.recentAirDate > 0 && a.recentAirDate > currentTimestamp);
+                              const bool bNotYetAired =
+                                  (b.recentAirDate > 0 && b.recentAirDate > currentTimestamp);
+                              if (a.recentAirDate == 0 && b.recentAirDate == 0) {
+                                  result = 0;
+                              } else if (a.recentAirDate == 0) {
+                                  result = ascending ? 1 : -1;
+                              } else if (b.recentAirDate == 0) {
+                                  result = ascending ? -1 : 1;
+                              } else if (aNotYetAired != bNotYetAired) {
+                                  result = bNotYetAired ? (ascending ? -1 : 1)
+                                                        : (ascending ? 1 : -1);
+                              } else if (a.recentAirDate < b.recentAirDate) {
+                                  result = -1;
+                              } else if (a.recentAirDate > b.recentAirDate) {
+                                  result = 1;
+                              } else {
+                                  result = 0;
+                              }
+                              break;
+                          }
+                          case AnimeChain::SortCriteria::ByRepresentativeId:
+                          default:
+                              result = a.repAid - b.repAid;
+                              break;
+                      }
+                  }
+                  return ascending ? (result < 0) : (result > 0);
               });
+
+    QList<AnimeChain> displayedChains;
+    displayedChains.reserve(entries.size());
+    for (const ChainSortEntry& entry : std::as_const(entries)) {
+        displayedChains.append(entry.chain);
+    }
     
     // Rebuild flattened anime ID list from sorted displayed chains
     m_orderedAnimeIds.clear();
     m_aidToChainIndex.clear();
     
     for (int i = 0; i < displayedChains.size(); ++i) {
-        for (int aid : displayedChains[i].getAnimeIds()) {
+        const QList<int> chainAids = displayedChains.at(i).getAnimeIds();
+        for (int aid : chainAids) {
             m_orderedAnimeIds.append(aid);
             m_aidToChainIndex[aid] = i;
         }
