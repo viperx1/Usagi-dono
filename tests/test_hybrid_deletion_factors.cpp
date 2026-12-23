@@ -47,6 +47,7 @@ private slots:
     void testEpisodeLockProtectsFileWithStaleCache();
     void testLockedAnimeOffersLowerRatedDuplicate();
     void testLockedAnimeKeepsPreferredGroupOverLowerGroup();
+    void testLockedAnimeKeepsNewerRevision();
     void testLockedAnimeOffersUnviewedDuplicate();
     void testLockedEpisodeOffersDuplicateWithSameMetadata();
     void testLockedEpisodeKeepsPreferredLanguageOverQuality();
@@ -779,6 +780,37 @@ void TestHybridDeletionFactors::testLockedAnimeKeepsPreferredGroupOverLowerGroup
     QVERIFY(lower.reason.contains("Preferred"));
     QVERIFY(lower.reason.contains("Lower"));
     prefs.clearPreferences();
+}
+
+void TestHybridDeletionFactors::testLockedAnimeKeepsNewerRevision()
+{
+    insertAnime(85, 12);
+    // v1 is smaller, so an old size tie-breaker would keep the wrong file.
+    insertFile(1, 85, 851, 1071, 200LL * 1024 * 1024, "/test/locked-rev-v1.mkv", 1,
+               4000, "1920x1080", "H.264", 1200);
+    insertFile(2, 85, 851, 1072, 210LL * 1024 * 1024, "/test/locked-rev-v2.mkv", 1,
+               4000, "1920x1080", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', state = 1 WHERE fid = 1071"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', state = 5 WHERE fid = 1072"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (85, NULL, 1)"));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate v2 = classifier.classify(2);
+    QCOMPARE(v2.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(v2.locked);
+
+    const DeletionCandidate v1 = classifier.classify(1);
+    QVERIFY(!v1.locked);
+    QCOMPARE(v1.tier, static_cast<int>(DeletionTier::SUPERSEDED_REVISION));
+    QCOMPARE(v1.replacementLid, 2);
 }
 
 void TestHybridDeletionFactors::testLockedAnimeOffersUnviewedDuplicate()

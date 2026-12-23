@@ -295,6 +295,14 @@ bool HybridDeletionClassifier::isHigherRatedAlternative(
             return lhsPreferred;
         }
     }
+    // A newer file revision always supersedes an older revision of the same
+    // episode (unless the older file belongs to a preferred group, handled
+    // above). This ensures v2 is kept and v1 is the superseded candidate.
+    const int lhsVersion = fileVersionFromState(lhs.state);
+    const int rhsVersion = fileVersionFromState(rhs.state);
+    if (lhsVersion != rhsVersion) {
+        return lhsVersion > rhsVersion;
+    }
     if (lhs.languageTier != rhs.languageTier) {
         return lhs.languageTier > rhs.languageTier;
     }
