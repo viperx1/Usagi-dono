@@ -46,6 +46,7 @@ private slots:
     void testAnimeLockProtectsLastRemainingFileWithStaleCache();
     void testEpisodeLockProtectsFileWithStaleCache();
     void testLockedAnimeOffersLowerRatedDuplicate();
+    void testLockedAnimeOffersUnviewedDuplicate();
     void testLockedEpisodeOffersDuplicateWithSameMetadata();
     void testLockedEpisodeKeepsPreferredLanguageOverQuality();
     void testQualityComparisonUsesOrderedQualityRank();
@@ -737,6 +738,35 @@ void TestHybridDeletionFactors::testLockedAnimeOffersLowerRatedDuplicate()
     QVERIFY(!duplicate.locked);
     QCOMPARE(duplicate.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
     QCOMPARE(duplicate.replacementLid, 1);
+}
+
+void TestHybridDeletionFactors::testLockedAnimeOffersUnviewedDuplicate()
+{
+    insertAnime(83, 12);
+    insertFile(1, 83, 831, 1051, 200LL * 1024 * 1024, "/test/locked-unviewed-a.mkv", 1,
+               4000, "1920x1080", "H.264", 1200);
+    insertFile(2, 83, 831, 1052, 200LL * 1024 * 1024, "/test/locked-unviewed-b.mkv", 1,
+               4000, "1920x1080", "H.264", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid IN (1051, 1052)"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+    QVERIFY(q.exec("INSERT INTO deletion_locks (aid, eid, locked_at) VALUES (83, NULL, 1)"));
+
+    DeletionLockManager lockManager;
+    lockManager.reloadCaches();
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate kept = classifier.classify(1);
+    QCOMPARE(kept.tier, static_cast<int>(DeletionTier::PROTECTED));
+    QVERIFY(kept.locked);
+
+    const DeletionCandidate duplicate = classifier.classify(2);
+    QVERIFY(!duplicate.locked);
+    QCOMPARE(duplicate.tier, static_cast<int>(DeletionTier::LEARNED_PREFERENCE));
+    QVERIFY(duplicate.reason.contains("locked"));
 }
 
 void TestHybridDeletionFactors::testLockedEpisodeOffersDuplicateWithSameMetadata()

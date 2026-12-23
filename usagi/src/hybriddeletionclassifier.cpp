@@ -461,10 +461,11 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     }
     const bool animeLocked = m_lockManager.isAnimeLocked(c.aid);
     const bool episodeLocked = m_lockManager.isEpisodeLocked(c.eid);
-    if (deletionLocked > 0 || animeLocked || episodeLocked) {
+    const bool hasLock = deletionLocked > 0 || animeLocked || episodeLocked;
+    bool lockedDuplicate = false;
+    if (hasLock) {
         // A lock keeps exactly one file per locked episode: its highest-rated
-        // local file. Lower-rated duplicates remain eligible for the normal
-        // procedural/learned deletion tiers.
+        // local file. Lower-rated duplicates remain eligible for deletion.
         if (isHighestRatedForEpisode(lid, c.eid)) {
             c.tier   = DeletionTier::PROTECTED;
             c.locked = true;
@@ -474,6 +475,7 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
                        : "Episode locked (highest rated kept)";
             return c;
         }
+        lockedDuplicate = true;
     }
 
     // Gap protection delegated to WatchSessionManager's existing wouldCreateGap logic
@@ -523,13 +525,19 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     }
 
     // ── Tier 4: learned preference (plus procedural score contributions) ──
-    if (viewed > 0) {
+    // A non-best duplicate of a locked episode is redundant content even when
+    // the episode is still unwatched: the lock already keeps its best copy.
+    if (viewed > 0 || lockedDuplicate) {
         DeletionCandidate t3 = classifyTier3(
             lid,
             computeStorageDensity(fileSize, bitrateKbps, resolution, codec, lengthSecs),
             c.aid,
             c.eid,
             computeWatchDistanceInfo(c.aid, epno));
+        if (lockedDuplicate && viewed <= 0) {
+            t3.reason = QString("Duplicate in locked episode (highest rated kept). %1")
+                .arg(t3.reason);
+        }
         return attachMeta(t3);
     }
 

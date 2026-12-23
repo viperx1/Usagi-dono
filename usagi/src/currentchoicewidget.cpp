@@ -954,14 +954,17 @@ void CurrentChoiceWidget::showCandidateInAvsB(const DeletionCandidate &c, bool i
     updateGroupPreferenceButtons(c, nullptr);
 
     if (isLocked) {
-        m_currentALid = -1;
+        m_currentALid = c.lid;
         m_currentBLid = -1;
-        m_readOnlyMode = true;
+        m_readOnlyMode = false;
         m_avsbStatusLabel->setText(QString::fromUtf8("\xF0\x9F\x94\x92 Locked file"));
         m_infoBLabel->setText("");
-        m_deleteAButton->setVisible(false);
+        // Manual deletion is allowed after an explicit confirmation; the lock
+        // only blocks automatic/queue deletion.
+        m_deleteAButton->setVisible(true);
+        m_deleteAButton->setText("Delete A");
         m_deleteBButton->setVisible(false);
-        m_skipButton->setVisible(false);
+        m_skipButton->setVisible(true);
         m_backToQueueButton->setVisible(true);
     } else {
         m_currentALid = c.lid;
@@ -1177,11 +1180,24 @@ void CurrentChoiceWidget::onDeleteAClicked()
         emit deleteFileRequested(deletedLid, reason, deletionType);
     } else {
         // Single confirmation: delete, no learning
-        LOG(QString("[Choice] selected mode=single action=confirm-delete deletedLid=%1")
-            .arg(m_currentALid));
-        const QString reason = m_currentPromptReason.isEmpty() ? m_currentA.reason
-                                                               : m_currentPromptReason;
-        const QString deletionType = (m_currentTarget == QLatin1String("__manual__"))
+        if (m_currentA.locked) {
+            const QMessageBox::StandardButton reply = QMessageBox::question(
+                this, "Delete Locked File",
+                "This file is locked against automatic deletion.\n\n"
+                "Delete it manually anyway?",
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (reply != QMessageBox::Yes) {
+                return;
+            }
+        }
+        LOG(QString("[Choice] selected mode=single action=confirm-delete deletedLid=%1 locked=%2")
+            .arg(m_currentALid).arg(m_currentA.locked ? 1 : 0));
+        const QString reason = m_currentA.locked
+            ? QStringLiteral("Manual deletion of locked file")
+            : (m_currentPromptReason.isEmpty() ? m_currentA.reason
+                                               : m_currentPromptReason);
+        const QString deletionType = (m_currentTarget == QLatin1String("__manual__")
+                                      || m_currentA.locked)
             ? QStringLiteral("manual") : QString();
         emit deleteFileRequested(m_currentALid, reason, deletionType);
     }

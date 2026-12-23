@@ -1242,9 +1242,11 @@ Window::Window()
     connect(currentChoiceWidget, &CurrentChoiceWidget::deleteFileRequested,
             this, [this](int lid, const QString &reason, const QString &deletionType) {
         if (!watchSessionManager) return;
-        // Store candidate info from the queue for history recording
-        for (const DeletionCandidate &c : deletionQueue->candidates()) {
-            if (c.lid == lid) {
+        // Store candidate info from the queue for history recording. Locked
+        // files can be manually deleted after confirmation, so include them.
+        auto collectInfo = [&](const QList<DeletionCandidate> &list) {
+            for (const DeletionCandidate &c : list) {
+                if (c.lid != lid) continue;
                 DeletionCandidate info = c;
                 info.reason = reason.isEmpty()
                     ? (info.reason.isEmpty() ? QStringLiteral("user_avsb") : info.reason)
@@ -1254,8 +1256,12 @@ Window::Window()
                 QFileInfo fi(info.filePath);
                 info.fileSize = fi.exists() ? fi.size() : 0;
                 m_pendingDeletionInfo[lid] = info;
-                break;
+                return true;
             }
+            return false;
+        };
+        if (!collectInfo(deletionQueue->candidates())) {
+            collectInfo(deletionQueue->lockedFiles());
         }
         watchSessionManager->deleteFile(lid, watchSessionManager->isActualDeletionEnabled());
     });
