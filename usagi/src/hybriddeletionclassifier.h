@@ -55,6 +55,7 @@ private:
         QString path;
         int state = 0;
         QString quality;
+        QString source;
         QString audioLang;
         QString subLang;
         int gid = 0;

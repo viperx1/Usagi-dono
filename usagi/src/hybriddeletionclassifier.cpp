@@ -60,6 +60,40 @@ int qualityScore(const QString &quality)
     return -1;
 }
 
+// Source category ranking. Higher = better source generation.
+int sourceRank(const QString &source)
+{
+    const QString s = source.trimmed().toLower();
+    if (s.isEmpty() || s == "unknown") return 0;
+    if (s.contains("blu-ray") || s.contains("bluray")
+        || s.contains("hd-dvd") || s.contains("hddvd")) return 70;
+    if (s.contains("www") || s.contains("web") || s.contains("web-dl")
+        || s.contains("webdl") || s.contains("webrip")) return 60;
+    if (s.contains("hdtv")) return 50;
+    if (s.contains("dvd")) return 40;
+    if (s == "tv" || s.contains("dtv") || s.contains("tvrip")) return 30;
+    if (s.contains("laserdisc") || s == "ld" || s.contains("vhs")
+        || s.contains("vcd") || s.contains("svcd")) return 20;
+    return 0;
+}
+
+// Codec generation ranking. Higher = more efficient/newer codec generation.
+int codecQualityRank(const QString &codec)
+{
+    const QString c = codec.trimmed().toLower();
+    if (c.isEmpty() || c == "unknown") return 0;
+    if (c.contains("av1") || c.contains("av01")) return 60;
+    if (c.contains("hevc") || c.contains("h265") || c.contains("h.265")
+        || c.contains("x265")) return 50;
+    if (c.contains("vp9") || c.contains("vp09")) return 45;
+    if (c.contains("h264") || c.contains("h.264") || c.contains("avc")
+        || c.contains("x264")) return 40;
+    if (c.contains("xvid") || c.contains("divx") || c.contains("mpeg4")
+        || c.contains("h263")) return 20;
+    if (c.contains("mpeg2") || c.contains("mpeg-2")) return 10;
+    return 0;
+}
+
 
 QString episodeLabelFor(const QString &epnoRaw, const QString &nameRaw)
 {
@@ -108,7 +142,8 @@ void HybridDeletionClassifier::refreshCaches() const
 
     QSqlQuery q(db);
     if (!q.exec("SELECT m.lid, m.eid, lf.path, f.state, f.quality, f.lang_dub, f.lang_sub, "
-                "f.gid, g.name, f.size, f.bitrate_video, f.resolution, f.codec_video, f.length "
+                "f.gid, g.name, f.size, f.bitrate_video, f.resolution, f.codec_video, f.length, "
+                "f.source "
                 "FROM mylist m "
                 "JOIN local_files lf ON lf.id = m.local_file "
                 "LEFT JOIN file f ON f.fid = m.fid "
@@ -131,6 +166,7 @@ void HybridDeletionClassifier::refreshCaches() const
         alt.resolution   = q.value(11).toString();
         alt.videoCodec   = q.value(12).toString();
         alt.length       = q.value(13).toLongLong();
+        alt.source       = q.value(14).toString();
 
         // Q12/Q16/Q39/Q43: highest-rated under a lock uses subtitle
         // preference rank first, then audio preference rank, then the
@@ -252,8 +288,7 @@ double HybridDeletionClassifier::computeCompositeQuality(
         actualMbps = (static_cast<double>(alt.fileSize) * 8.0 / alt.length) / 1000000.0;
     }
     const double resolutionScale = megapixels / 2.07;
-    const double codecEfficiency = m_sessionManager.getCodecEfficiency(alt.videoCodec);
-    const double expectedMbps = m_preferredBitrate * resolutionScale * codecEfficiency;
+    const double expectedMbps = m_preferredBitrate * resolutionScale;
     const double bitrateNorm = (actualMbps > 0.0 && expectedMbps > 0.0)
         ? qMin(2.0, actualMbps / expectedMbps)
         : 0.0;
@@ -263,8 +298,8 @@ double HybridDeletionClassifier::computeCompositeQuality(
     // proof that the file is worse than a known-quality duplicate.
     const double qualityComponent = (rank >= 0 ? rank : 3) * 0.5;
 
-    // Bitrate normalization already accounts for codec compression
-    // efficiency, so no separate codec-name bonus is added.
+    // Source and codec generation are ranked separately before this score;
+    // bitrate density here is resolution-normalized raw bitrate only.
     return resolutionScore + bitrateNorm + qualityComponent;
 }
 
@@ -297,6 +332,16 @@ bool HybridDeletionClassifier::isHigherRatedAlternative(
     }
     if (lhs.audioRank != rhs.audioRank) {
         return lhs.audioRank > rhs.audioRank;
+    }
+    const int lhsSourceRank = sourceRank(lhs.source);
+    const int rhsSourceRank = sourceRank(rhs.source);
+    if (lhsSourceRank != rhsSourceRank) {
+        return lhsSourceRank > rhsSourceRank;
+    }
+    const int lhsCodecRank = codecQualityRank(lhs.videoCodec);
+    const int rhsCodecRank = codecQualityRank(rhs.videoCodec);
+    if (lhsCodecRank != rhsCodecRank) {
+        return lhsCodecRank > rhsCodecRank;
     }
     if (std::abs(lhs.compositeQuality - rhs.compositeQuality) > 1e-9) {
         return lhs.compositeQuality > rhs.compositeQuality;
@@ -841,6 +886,21 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
         }
         return QString("%1 %2").arg(resolution, codec);
     };
+    auto sourceLabel = [](const EpisodeAlternative &alt) {
+        return alt.source.trimmed().isEmpty()
+            ? QStringLiteral("unknown") : alt.source.trimmed();
+    };
+    auto codecLabel = [](const EpisodeAlternative &alt) {
+        return alt.videoCodec.trimmed().isEmpty()
+            ? QStringLiteral("unknown codec") : alt.videoCodec.trimmed();
+    };
+    auto assignDuplicate = [&c](const EpisodeAlternative &alt, const QString &reason) {
+        c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
+        c.replacementLid  = alt.lid;
+        c.replacementPath = alt.path;
+        c.reason = reason;
+        c.learnedScore = 0.0;
+    };
 
     // Check for higher-quality local file for the same episode
     const auto alternatives = m_episodeAlternatives.value(eid);
@@ -856,27 +916,45 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
             // Missing quality metadata on the alternative is not proof it is better.
             continue;
         }
+        // Source category first, then codec generation, before bitrate or
+        // AniDB quality/file-size details. Require comparable video metadata
+        // so incomplete metadata is never treated as proof of lower quality.
+        const bool comparableVideo = ownAlt
+            && hasComparableVideoMetadata(*ownAlt)
+            && hasComparableVideoMetadata(alt);
+        if (comparableVideo) {
+            const int ownSourceRank = sourceRank(ownAlt->source);
+            const int altSourceRank = sourceRank(alt.source);
+            if (altSourceRank > ownSourceRank) {
+                assignDuplicate(alt, QString("Lower quality duplicate (source: %1 -> %2)")
+                    .arg(sourceLabel(*ownAlt), sourceLabel(alt)));
+                return c;
+            }
+            if (altSourceRank < ownSourceRank) {
+                continue;
+            }
+            const int ownCodecRank = codecQualityRank(ownAlt->videoCodec);
+            const int altCodecRank = codecQualityRank(alt.videoCodec);
+            if (altCodecRank > ownCodecRank) {
+                assignDuplicate(alt, QString("Lower quality duplicate (codec: %1 -> %2)")
+                    .arg(codecLabel(*ownAlt), codecLabel(alt)));
+                return c;
+            }
+            if (altCodecRank < ownCodecRank) {
+                continue;
+            }
+        }
         if (altQualityScore > ownQualityScore) {
-            c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
-            c.replacementLid  = alt.lid;
-            c.replacementPath = alt.path;
-            c.reason = QString("Lower quality duplicate (quality: %1 -> %2)")
-                .arg(quality, alt.quality);
-            c.learnedScore = 0.0;
+            assignDuplicate(alt, QString("Lower quality duplicate (quality: %1 -> %2)")
+                .arg(quality, alt.quality));
             return c;
         }
-        // Same AniDB quality string: compare the composite video quality
-        // (resolution, codec generation, bitrate relative to expected).
-        if (altQualityScore == ownQualityScore && ownAlt
-                && hasComparableVideoMetadata(*ownAlt)
-                && hasComparableVideoMetadata(alt)
+        // Same source, codec, and AniDB quality: compare the remaining
+        // resolution/raw-bitrate composite.
+        if (altQualityScore == ownQualityScore && comparableVideo
                 && alt.compositeQuality > ownAlt->compositeQuality + 1e-9) {
-            c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
-            c.replacementLid  = alt.lid;
-            c.replacementPath = alt.path;
-            c.reason = QString("Lower quality duplicate (video: %1 -> %2)")
-                .arg(videoLabel(*ownAlt), videoLabel(alt));
-            c.learnedScore = 0.0;
+            assignDuplicate(alt, QString("Lower quality duplicate (video: %1 -> %2)")
+                .arg(videoLabel(*ownAlt), videoLabel(alt)));
             return c;
         }
     }

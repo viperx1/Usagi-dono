@@ -53,6 +53,9 @@ private slots:
     void testLockedEpisodeKeepsPreferredLanguageOverQuality();
     void testQualityComparisonUsesOrderedQualityRank();
     void testCompositeQualityDuplicateDetected();
+    void testSourceRankBeatsCodecAndBitrate();
+    void testCodecRankBeatsRawBitrate();
+    void testSourceRankOrder();
     void testIncompleteVideoMetadataNotLowerQualityDuplicate();
     void testMissingQualityIsNotLowerQualityDuplicate();
     void testCandidateDisplayMetadataUsesTitleFallback();
@@ -961,6 +964,109 @@ void TestHybridDeletionFactors::testCompositeQualityDuplicateDetected()
     QCOMPARE(low.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
     QCOMPARE(low.replacementLid, 1);
     QVERIFY(low.reason.contains("Video:") || low.reason.contains("video:"));
+}
+
+void TestHybridDeletionFactors::testSourceRankBeatsCodecAndBitrate()
+{
+    insertAnime(88, 12);
+    insertFile(1, 88, 881, 1151, 200LL * 1024 * 1024, "/test/source-best.mkv", 1,
+               3000, "1920x1080", "H.264", 1200);
+    insertFile(2, 88, 881, 1152, 200LL * 1024 * 1024, "/test/source-worse.mkv", 1,
+               8000, "1920x1080", "HEVC", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', source = 'Blu-ray' WHERE fid = 1151"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', source = 'www' WHERE fid = 1152"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate bluray = classifier.classify(1);
+    QVERIFY(bluray.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+
+    const DeletionCandidate web = classifier.classify(2);
+    QCOMPARE(web.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(web.replacementLid, 1);
+    QVERIFY(web.reason.contains("source"));
+    QVERIFY(web.reason.contains("Blu-ray"));
+    QVERIFY(web.reason.contains("www"));
+}
+
+void TestHybridDeletionFactors::testCodecRankBeatsRawBitrate()
+{
+    insertAnime(89, 12);
+    insertFile(1, 89, 891, 1161, 398255228LL, "/test/codec-hevc.mkv", 1,
+               1907, "1920x1080", "HEVC", 1489);
+    insertFile(2, 89, 891, 1162, 735157863LL, "/test/codec-avc.mkv", 1,
+               3717, "1920x1080", "H264/AVC", 1489);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', source = 'www' WHERE fid IN (1161, 1162)"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate hevc = classifier.classify(1);
+    QVERIFY(hevc.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+
+    const DeletionCandidate avc = classifier.classify(2);
+    QCOMPARE(avc.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(avc.replacementLid, 1);
+    QVERIFY(avc.reason.contains("codec"));
+    QVERIFY(avc.reason.contains("H264/AVC"));
+    QVERIFY(avc.reason.contains("HEVC"));
+}
+
+void TestHybridDeletionFactors::testSourceRankOrder()
+{
+    insertAnime(90, 12);
+    const QStringList sources = {
+        QStringLiteral("Blu-ray"), QStringLiteral("www"),
+        QStringLiteral("HDTV"), QStringLiteral("DVD"),
+        QStringLiteral("TV"), QStringLiteral("LD")
+    };
+    const int pairCount = sources.size() - 1;
+    for (int i = 0; i < pairCount; ++i) {
+        const int eid = 901 + i;
+        const int fidBase = 1171 + i * 2;
+        insertFile(i * 2 + 1, 90, eid, fidBase, 200LL * 1024 * 1024,
+                   QString("/test/source-hi-%1.mkv").arg(fidBase), i + 1,
+                   4000, "1920x1080", "H.264", 1200);
+        insertFile(i * 2 + 2, 90, eid, fidBase + 1, 200LL * 1024 * 1024,
+                   QString("/test/source-lo-%1.mkv").arg(fidBase + 1), i + 1,
+                   4000, "1920x1080", "H.264", 1200);
+    }
+
+    QSqlQuery q(QSqlDatabase::database());
+    for (int i = 0; i < pairCount; ++i) {
+        const int fidBase = 1171 + i * 2;
+        QVERIFY(q.exec(QString("UPDATE file SET quality = 'very high', source = '%1' "
+                               "WHERE fid = %2")
+                           .arg(sources.at(i)).arg(fidBase)));
+        QVERIFY(q.exec(QString("UPDATE file SET quality = 'very high', source = '%1' "
+                               "WHERE fid = %2")
+                           .arg(sources.at(i + 1)).arg(fidBase + 1)));
+    }
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    // Blu-ray > www > HDTV > DVD > TV > LD.
+    for (int i = 0; i < pairCount; ++i) {
+        const DeletionCandidate lower = classifier.classify(i * 2 + 2);
+        QCOMPARE(lower.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+        QCOMPARE(lower.replacementLid, i * 2 + 1);
+        QVERIFY(lower.reason.contains("source"));
+    }
 }
 
 void TestHybridDeletionFactors::testIncompleteVideoMetadataNotLowerQualityDuplicate()
