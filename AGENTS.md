@@ -1,5 +1,7 @@
 Always commit and push after making changes.
 
+Prefer using the edit tool when editing files.
+
 Editing AGENTS.md without a strict operator order is strictly prohibited.
 
 Do not guess. Work only from raw evidence.
