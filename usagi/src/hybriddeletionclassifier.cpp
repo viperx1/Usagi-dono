@@ -69,9 +69,9 @@ int sourceRank(const QString &source)
     if (s.isEmpty() || s == "unknown") return 0;
     if (s.contains("blu-ray") || s.contains("bluray")
         || s.contains("hd-dvd") || s.contains("hddvd")) return 90;
+    if (s.contains("dvd")) return 80;
     if (s.contains("www") || s == "web" || s.contains("web-dl")
-        || s.contains("webdl") || s.contains("webrip")) return 80;
-    if (s.contains("dvd")) return 70;
+        || s.contains("webdl") || s.contains("webrip")) return 70;
     if (s.contains("hdtv")) return 60;
     if (s.contains("laserdisc") || s == "ld") return 50;
     if (s == "dtv" || s.contains("digital tv")) return 40;

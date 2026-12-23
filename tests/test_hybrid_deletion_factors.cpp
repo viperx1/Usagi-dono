@@ -1028,8 +1028,8 @@ void TestHybridDeletionFactors::testSourceRankOrder()
 {
     insertAnime(90, 12);
     const QStringList sources = {
-        QStringLiteral("Blu-ray"), QStringLiteral("www"),
-        QStringLiteral("DVD"), QStringLiteral("HDTV"),
+        QStringLiteral("Blu-ray"), QStringLiteral("DVD"),
+        QStringLiteral("www"), QStringLiteral("HDTV"),
         QStringLiteral("LD"), QStringLiteral("DTV"),
         QStringLiteral("TV"), QStringLiteral("VHS")
     };
@@ -1062,7 +1062,7 @@ void TestHybridDeletionFactors::testSourceRankOrder()
     WatchSessionManager sessionManager;
     HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
 
-    // Blu-ray > www > DVD > HDTV > LD > DTV > TV > VHS.
+    // Blu-ray > DVD > www > HDTV > LD > DTV > TV > VHS.
     for (int i = 0; i < pairCount; ++i) {
         const DeletionCandidate lower = classifier.classify(i * 2 + 2);
         QCOMPARE(lower.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
