@@ -377,7 +377,7 @@ private:
     void connectCardSignals(AnimeCard *card);
     
     // Request missing anime metadata
-    void requestAnimeMetadata(int aid, const QString& reason = QString());
+    void requestAnimeMetadata(int aid, const QString& reason = QString(), bool force = false);
     
     // Download poster for anime
     void downloadPoster(int aid, const QString &picname);

@@ -1345,12 +1345,12 @@ void MyListCardManager::onFetchDataRequested(int aid)
     
     bool requestedAnything = false;
     
-    // Request metadata if not already requested (requestAnimeMetadata handles deduplication)
-    if (!m_animeMetadataRequested.contains(aid)) {
-        needsMetadata = true;
-        requestedAnything = true;
-        LOG(QString("[MyListCardManager] Will request anime metadata for aid=%1").arg(aid));
-    }
+    // Manual Fetch data is an explicit user action: always dispatch a forced
+    // metadata request (bypassing both local dedupe and the API cache TTL) so
+    // missing metadata is actually fetched.
+    needsMetadata = true;
+    requestedAnything = true;
+    LOG(QString("[MyListCardManager] Will request anime metadata for aid=%1").arg(aid));
     
     // Request poster if needed and not already downloaded
     if (m_animeNeedingPoster.contains(aid) && m_animePicnames.contains(aid)) {
@@ -1361,7 +1361,7 @@ void MyListCardManager::onFetchDataRequested(int aid)
         locker.unlock();
         
         if (needsMetadata) {
-            requestAnimeMetadata(aid, "fetch-data-request: metadata missing");
+            requestAnimeMetadata(aid, "fetch-data-request: metadata missing", true);
         }
         if (needsPoster) {
             downloadPoster(aid, picname);
@@ -1369,7 +1369,7 @@ void MyListCardManager::onFetchDataRequested(int aid)
     } else {
         locker.unlock();
         if (needsMetadata) {
-            requestAnimeMetadata(aid, "fetch-data-request: metadata missing");
+            requestAnimeMetadata(aid, "fetch-data-request: metadata missing", true);
         }
     }
     
@@ -2088,7 +2088,7 @@ void MyListCardManager::loadEpisodesForCardFromCache(AnimeCard *card, int /*aid*
     }
 }
 
-void MyListCardManager::requestAnimeMetadata(int aid, const QString& reason)
+void MyListCardManager::requestAnimeMetadata(int aid, const QString& reason, bool force)
 {
     const quint64 requestSeq = ++s_metadataRequestSequence;
     
@@ -2114,13 +2114,16 @@ void MyListCardManager::requestAnimeMetadata(int aid, const QString& reason)
             .arg(aid)
             .arg(m_animeMetadataRequested.contains(aid) ? "true" : "false")
             .arg(m_animeMetadataRequested.size()));
-        if (m_animeMetadataRequested.contains(aid)) {
+        if (m_animeMetadataRequested.contains(aid) && !force) {
             if (reason.isEmpty()) {
                 LOG(QString("[MyListCardManager] requestAnimeMetadata[%1] local dedupe hit for anime %2 - skipping duplicate request").arg(requestSeq).arg(aid));
             } else {
                 LOG(QString("[MyListCardManager] requestAnimeMetadata[%1] local dedupe hit for anime %2 - skipping duplicate request (reason: %3)").arg(requestSeq).arg(aid).arg(reason));
             }
             return;
+        }
+        if (force && m_animeMetadataRequested.contains(aid)) {
+            LOG(QString("[MyListCardManager] requestAnimeMetadata[%1] force refresh requested for anime %2 - bypassing local dedupe").arg(requestSeq).arg(aid));
         }
         m_animeMetadataRequested.insert(aid);
     }
@@ -2148,7 +2151,7 @@ void MyListCardManager::requestAnimeMetadata(int aid, const QString& reason)
     } else {
         LOG(QString("[MyListCardManager] requestAnimeMetadata[%1] dispatching metadata request for anime %2 (reason: %3)").arg(requestSeq).arg(aid).arg(reason));
     }
-    QString animeTag = adbapi->Anime(aid);
+    QString animeTag = adbapi->Anime(aid, force);
     LOG(QString("[MyListCardManager] requestAnimeMetadata[%1] dispatched Anime(%2), returned tag=%3")
         .arg(requestSeq)
         .arg(aid)

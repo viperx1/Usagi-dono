@@ -350,7 +350,7 @@ public:
 	QString NotifyGet(int nid);
 	QString MylistExport(QString template_name = "xml-plain-cs");
 	QString Episode(int eid);
-	QString Anime(int aid);
+	QString Anime(int aid, bool force = false);
 	QString Calendar();
 	
 	// Command builders - return formatted command strings for testing

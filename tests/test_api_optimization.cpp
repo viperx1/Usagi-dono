@@ -1,5 +1,6 @@
 #include <QTest>
 #include <QString>
+#include <QDateTime>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryFile>
@@ -56,6 +57,7 @@ private slots:
     void testEpisodeCommandSkipsRequestWhenEpisodeExists();
     void testEpisodeCommandRequestsWhenPartialData();
     void testAnimeCommandExcludesNameFields();
+    void testAnimeCommandForceBypassesCache();
 
 private:
     TestableAniDBApi* api;
@@ -335,6 +337,30 @@ void TestApiOptimization::testEpisodeCommandSkipsRequestWhenEpisodeExists()
     // Verify no new packet was added
     QString cmd = getLastPacketCommand();
     QVERIFY(cmd.isEmpty());
+}
+
+void TestApiOptimization::testAnimeCommandForceBypassesCache()
+{
+    clearPackets();
+    const int aid = 4321;
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery query(db);
+    query.prepare("INSERT INTO `anime` (aid, year, type, last_mask, last_checked) "
+                  "VALUES (?, '2023', 'TV Series', '0x8C00EEFF7F80F8', ?)");
+    query.addBindValue(aid);
+    query.addBindValue(QDateTime::currentSecsSinceEpoch());
+    QVERIFY(query.exec());
+
+    // Fresh cache entry: the automatic path skips the request.
+    (void)api->Anime(aid);
+    QVERIFY(getLastPacketCommand().isEmpty());
+
+    // Explicit user fetch must bypass the cache and dispatch the request.
+    (void)api->Anime(aid, true);
+    QString cmd = getLastPacketCommand();
+    QVERIFY(!cmd.isEmpty());
+    QVERIFY(cmd.contains("ANIME"));
+    QVERIFY(cmd.contains(QString("aid=%1").arg(aid)));
 }
 
 void TestApiOptimization::testAnimeCommandExcludesNameFields()

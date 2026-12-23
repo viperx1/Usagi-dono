@@ -2368,7 +2368,7 @@ QString AniDBApi::Episode(int eid)
 	return GetTag(msg);
 }
 
-QString AniDBApi::Anime(int aid)
+QString AniDBApi::Anime(int aid, bool force)
 {
 	// Check which anime fields are already present in database FIRST
 	// to avoid unnecessary Auth() calls
@@ -2717,7 +2717,7 @@ QString AniDBApi::Anime(int aid)
 		qint64 currentTime = QDateTime::currentSecsSinceEpoch();
 		qint64 oneWeekInSeconds = 7 * 24 * 60 * 60;
 		
-		if(!lastMaskStr.isEmpty() && lastChecked > 0 && (currentTime - lastChecked) < oneWeekInSeconds)
+		if(!force && !lastMaskStr.isEmpty() && lastChecked > 0 && (currentTime - lastChecked) < oneWeekInSeconds)
 		{
 			// Data was checked less than a week ago - skip request even though fields are missing
 			Mask lastMask(lastMaskStr);
@@ -2727,6 +2727,12 @@ QString AniDBApi::Anime(int aid)
 			return GetTag("");
 		}
 		
+		if(force && !lastMaskStr.isEmpty() && lastChecked > 0 && (currentTime - lastChecked) < oneWeekInSeconds)
+		{
+			Logger::log(QString("[AniDB Cache] Forced fetch requested for AID %1 - bypassing %2-second cache age")
+						.arg(aid).arg(currentTime - lastChecked), __FILE__, __LINE__);
+		}
+
 		// If all fields are present, skip the request
 		if(amask == 0)
 		{
