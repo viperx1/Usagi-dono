@@ -53,6 +53,7 @@ private slots:
     void testLockedEpisodeKeepsPreferredLanguageOverQuality();
     void testQualityComparisonUsesOrderedQualityRank();
     void testCompositeQualityDuplicateDetected();
+    void testWebDlPreferredOverWebRipDuplicate();
     void testIncompleteVideoMetadataNotLowerQualityDuplicate();
     void testMissingQualityIsNotLowerQualityDuplicate();
     void testCandidateDisplayMetadataUsesTitleFallback();
@@ -961,6 +962,33 @@ void TestHybridDeletionFactors::testCompositeQualityDuplicateDetected()
     QCOMPARE(low.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
     QCOMPARE(low.replacementLid, 1);
     QVERIFY(low.reason.contains("Video:") || low.reason.contains("video:"));
+}
+
+void TestHybridDeletionFactors::testWebDlPreferredOverWebRipDuplicate()
+{
+    insertAnime(88, 12);
+    insertFile(1, 88, 881, 1151, 853630253LL,
+               "/test/[Group] Anime - 07 [1080p WEB-DL AVC].mkv", 1,
+               4648, "1920x1080", "H.264", 1200);
+    insertFile(2, 88, 881, 1152, 434921272LL,
+               "/test/[Group] Anime - 07 [1080p WEBRip HEVC].mkv", 1,
+               2256, "1920x1080", "HEVC", 1200);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid IN (1151, 1152)"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0 WHERE lid IN (1, 2)"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate webDl = classifier.classify(1);
+    QVERIFY(webDl.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+
+    const DeletionCandidate webRip = classifier.classify(2);
+    QCOMPARE(webRip.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(webRip.replacementLid, 1);
 }
 
 void TestHybridDeletionFactors::testIncompleteVideoMetadataNotLowerQualityDuplicate()

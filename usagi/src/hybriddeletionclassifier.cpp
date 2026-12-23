@@ -60,19 +60,15 @@ int qualityScore(const QString &quality)
     return -1;
 }
 
-// Codec generation ranking used only when choosing the highest-rated file
-// under a lock. Higher = better generation. Unknown codecs are treated as
-// H.264/AVC, matching WatchSessionManager::getCodecEfficiency().
-double codecGenerationScore(const QString &codec)
+// WEB-DL is a direct stream download with no capture/re-encode generation;
+// prefer it over a WEBRip of the same episode when technical quality is close.
+double sourcePreferenceBonus(const QString &path)
 {
-    const QString c = codec.toLower().trimmed();
-    if (c.contains("av1") || c.contains("av01")) return 4.0;
-    if (c.contains("hevc") || c.contains("h265") || c.contains("h.265") || c.contains("x265")) return 3.0;
-    if (c.contains("vp9") || c.contains("vp09")) return 2.5;
-    if (c.contains("h264") || c.contains("h.264") || c.contains("avc") || c.contains("x264")) return 2.0;
-    if (c.contains("xvid") || c.contains("divx") || c.contains("mpeg4") || c.contains("h263")) return 1.0;
-    if (c.contains("mpeg2") || c.contains("mpeg-2")) return 0.5;
-    return 2.0;
+    const QString lower = path.toLower();
+    if (lower.contains("web-dl") || lower.contains("webdl")) {
+        return 1.0;
+    }
+    return 0.0;
 }
 
 QString episodeLabelFor(const QString &epnoRaw, const QString &nameRaw)
@@ -259,8 +255,6 @@ double HybridDeletionClassifier::computeCompositeQuality(
     const double megapixels = qMax(0.0, m_sessionManager.getResolutionMegapixels(alt.resolution));
     const double resolutionScore = std::log2(1.0 + megapixels);
 
-    const double codecScore = codecGenerationScore(alt.videoCodec);
-
     double actualMbps = 0.0;
     if (alt.videoBitrate > 0) {
         actualMbps = alt.videoBitrate / 1000.0;
@@ -279,7 +273,10 @@ double HybridDeletionClassifier::computeCompositeQuality(
     // proof that the file is worse than a known-quality duplicate.
     const double qualityComponent = (rank >= 0 ? rank : 3) * 0.5;
 
-    return resolutionScore + codecScore * 0.5 + bitrateNorm + qualityComponent;
+    // Bitrate normalization already accounts for codec compression
+    // efficiency, so adding another codec bonus would double-count it.
+    return resolutionScore + bitrateNorm + qualityComponent
+         + sourcePreferenceBonus(alt.path);
 }
 
 bool HybridDeletionClassifier::isHigherRatedAlternative(
