@@ -22,6 +22,45 @@
 #include <algorithm>
 #include <cmath>
 
+namespace {
+
+QString formatEpisodeLabel(const QString &epnoRaw, const QString &nameRaw)
+{
+    const QString epno = epnoRaw.trimmed();
+    const QString name = nameRaw.trimmed();
+    if (!epno.isEmpty()) {
+        return name.isEmpty() ? QString("Ep %1").arg(epno)
+                              : QString("Ep %1 - %2").arg(epno, name);
+    }
+    return name;
+}
+
+QString formatBytes(qint64 bytes)
+{
+    if (bytes <= 0) return QString();
+    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+    if (gb >= 1.0) return QString("%1 GB").arg(gb, 0, 'f', 2);
+    const double mb = bytes / (1024.0 * 1024.0);
+    return QString("%1 MB").arg(mb, 0, 'f', 1);
+}
+
+QString formatDurationSeconds(int seconds)
+{
+    if (seconds <= 0) return QString();
+    const int hours = seconds / 3600;
+    const int minutes = (seconds % 3600) / 60;
+    const int secs = seconds % 60;
+    if (hours > 0) {
+        return QString("%1:%2:%3").arg(hours)
+            .arg(minutes, 2, 10, QChar('0'))
+            .arg(secs, 2, 10, QChar('0'));
+    }
+    return QString("%1:%2").arg(minutes)
+        .arg(secs, 2, 10, QChar('0'));
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Construction
 // ---------------------------------------------------------------------------
@@ -778,11 +817,37 @@ void CurrentChoiceWidget::populateHistory()
 QString CurrentChoiceWidget::formatFileDetails(const DeletionCandidate &c) const
 {
     QStringList parts;
-    parts << c.animeName;
-    if (!c.episodeLabel.isEmpty()) parts << c.episodeLabel;
+    if (!c.animeName.trimmed().isEmpty()) parts << c.animeName.trimmed();
+    if (!c.episodeLabel.trimmed().isEmpty()) parts << c.episodeLabel.trimmed();
     if (!c.groupName.trimmed().isEmpty()) parts << QString("Group: %1").arg(c.groupName.trimmed());
+
+    QStringList technical;
+    if (!c.quality.trimmed().isEmpty()) technical << QString("Quality: %1").arg(c.quality.trimmed());
+    if (!c.source.trimmed().isEmpty()) technical << QString("Source: %1").arg(c.source.trimmed());
+    if (!c.resolution.trimmed().isEmpty()) technical << QString("Resolution: %1").arg(c.resolution.trimmed());
+    if (!c.videoCodec.trimmed().isEmpty() || c.videoBitrate > 0) {
+        QString video = c.videoCodec.trimmed();
+        if (c.videoBitrate > 0) {
+            video += video.isEmpty() ? QString("%1 kbps").arg(c.videoBitrate)
+                                     : QString(" (%1 kbps)").arg(c.videoBitrate);
+        }
+        technical << QString("Video: %1").arg(video);
+    }
+    if (!c.audioCodec.trimmed().isEmpty() || c.audioBitrate > 0) {
+        QString audio = c.audioCodec.trimmed();
+        if (c.audioBitrate > 0) {
+            audio += audio.isEmpty() ? QString("%1 kbps").arg(c.audioBitrate)
+                                     : QString(" (%1 kbps)").arg(c.audioBitrate);
+        }
+        technical << QString("Audio: %1").arg(audio);
+    }
+    if (c.length > 0) technical << QString("Duration: %1").arg(formatDurationSeconds(c.length));
+    const QString sizeText = formatBytes(c.fileSize);
+    if (!sizeText.isEmpty()) technical << QString("Size: %1").arg(sizeText);
+    if (!technical.isEmpty()) parts << technical.join(" | ");
+
     parts << QString("Tier: %1").arg(formatTier(c.tier));
-    parts << c.reason;
+    if (!c.reason.trimmed().isEmpty()) parts << c.reason.trimmed();
     if (c.locked) parts << QString::fromUtf8("\xF0\x9F\x94\x92 Locked");
     return parts.join("\n");
 }
@@ -1016,22 +1081,48 @@ DeletionCandidate CurrentChoiceWidget::queryFileDetails(int lid) const
     DeletionCandidate c;
     c.lid = lid;
     QSqlDatabase db = QSqlDatabase::database();
+    const QString animeTitleExpr = QStringLiteral(
+        "COALESCE(NULLIF(a.nameromaji, ''), "
+        "(SELECT t.title FROM anime_titles t WHERE t.aid = a.aid "
+        "ORDER BY CASE WHEN t.type = 1 AND t.language = 'x-jat' THEN 0 "
+        "WHEN t.type = 1 THEN 1 "
+        "WHEN t.type = 4 AND t.language = 'en' THEN 2 "
+        "WHEN t.type = 2 AND t.language = 'x-jat' THEN 3 "
+        "WHEN t.type = 4 THEN 4 "
+        "WHEN t.type = 2 THEN 5 ELSE 6 END, t.title LIMIT 1), '')");
     QSqlQuery q(db);
-    q.prepare("SELECT lf.path, a.nameromaji, m.aid, m.eid, f.gid, g.name "
+    q.prepare(QString("SELECT lf.path, %1, m.aid, m.eid, f.gid, g.name, "
+              "f.quality, f.source, f.resolution, f.codec_video, f.bitrate_video, "
+              "f.codec_audio, f.bitrate_audio, f.length, f.size, f.state, "
+              "e.epno, e.name, e.nameromaji "
               "FROM mylist m "
               "LEFT JOIN local_files lf ON lf.id = m.local_file "
               "LEFT JOIN anime a ON a.aid = m.aid "
               "LEFT JOIN file f ON f.fid = m.fid "
               "LEFT JOIN `group` g ON g.gid = f.gid "
-              "WHERE m.lid = :lid AND m.state != 3");
+              "LEFT JOIN episode e ON e.eid = m.eid "
+              "WHERE m.lid = :lid AND m.state != 3").arg(animeTitleExpr));
     q.bindValue(":lid", lid);
     if (q.exec() && q.next()) {
-        c.filePath  = q.value(0).toString();
-        c.animeName = q.value(1).toString();
-        c.aid       = q.value(2).toInt();
-        c.eid       = q.value(3).toInt();
-        c.gid       = q.value(4).toInt();
-        c.groupName = q.value(5).toString();
+        c.filePath     = q.value(0).toString();
+        c.animeName    = q.value(1).toString();
+        c.aid          = q.value(2).toInt();
+        c.eid          = q.value(3).toInt();
+        c.gid          = q.value(4).toInt();
+        c.groupName    = q.value(5).toString();
+        c.quality      = q.value(6).toString();
+        c.source       = q.value(7).toString();
+        c.resolution   = q.value(8).toString();
+        c.videoCodec   = q.value(9).toString();
+        c.videoBitrate = q.value(10).toInt();
+        c.audioCodec   = q.value(11).toString();
+        c.audioBitrate = q.value(12).toInt();
+        c.length       = q.value(13).toInt();
+        c.fileSize     = q.value(14).toLongLong();
+        c.state        = q.value(15).toInt();
+        QString episodeName = q.value(17).toString().trimmed();
+        if (episodeName.isEmpty()) episodeName = q.value(18).toString().trimmed();
+        c.episodeLabel = formatEpisodeLabel(q.value(16).toString(), episodeName);
     }
     return c;
 }

@@ -66,6 +66,10 @@ private slots:
     // Export notification interval tests
     void testNotifyCheckIntervalNotIncreasedWhenNotLoggedIn();
 
+    // 310 FILE ALREADY IN MYLIST metadata preservation
+    void testFileAlreadyInMylistPreservesFileMetadata();
+    void testReducedFileAmaskPreservesEpisodeData();
+
 private:
     AniDBApi* api;
     QString dbPath;
@@ -913,6 +917,139 @@ void TestAniDBApiCommands::testNotifyCheckIntervalNotIncreasedWhenNotLoggedIn()
     
     // Clean up database state (QScopedPointer automatically deletes testApi)
     query.exec("DELETE FROM `settings` WHERE `name` IN ('export_queued', 'export_check_attempts', 'export_check_interval_ms', 'export_queued_timestamp')");
+}
+
+void TestAniDBApiCommands::testFileAlreadyInMylistPreservesFileMetadata()
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    QVERIFY(db.isOpen());
+
+    const int fid = 4299001;
+    const int lid = 464479001;
+    const qint64 size = 1452236190;
+    const QString ed2k = QStringLiteral("39413f5c40a259ca35e995ac69fc016b");
+    const int aid = 20240;
+    const int eid = 317345;
+
+    QSqlQuery q(db);
+    q.prepare("INSERT OR REPLACE INTO `file` "
+              "(`fid`, `aid`, `eid`, `gid`, `lid`, `state`, `size`, `ed2k`, "
+              "`quality`, `source`, `codec_audio`, `bitrate_audio`, `codec_video`, "
+              "`bitrate_video`, `resolution`, `filetype`, `lang_dub`, `lang_sub`, "
+              "`length`, `filename`) "
+              "VALUES (?, ?, ?, 14642, 0, 4097, ?, ?, 'very high', 'www', '(HE-)AAC', 189, "
+              "'H264/AVC', 7972, '1920x1080', 'mkv', 'japanese', 'english', 1420, 'test-file.mkv')");
+    q.addBindValue(fid);
+    q.addBindValue(aid);
+    q.addBindValue(eid);
+    q.addBindValue(size);
+    q.addBindValue(ed2k);
+    QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+
+    const QString cmd = QString("MYLISTADD size=%1&ed2k=%2&viewed=0&state=1").arg(size).arg(ed2k);
+    q.prepare("INSERT INTO `packets` (`str`) VALUES (?)");
+    q.addBindValue(cmd);
+    QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+    QString tag;
+    q.prepare("SELECT `tag` FROM `packets` WHERE `str` = ? ORDER BY `tag` DESC LIMIT 1");
+    q.addBindValue(cmd);
+    QVERIFY(q.exec() && q.next());
+    tag = q.value(0).toString();
+
+    const QString response = QString("%1 310 FILE ALREADY IN MYLIST\n"
+                                     "%2|%3|%4|%5|0|1797982429|1|0||||0")
+                                 .arg(tag).arg(lid).arg(fid).arg(eid).arg(aid);
+    api->ParseMessage(response, "", "");
+
+    q.prepare("SELECT gid, quality, source, resolution, codec_video, bitrate_video, "
+              "codec_audio, bitrate_audio, length, filename FROM `file` WHERE fid = ?");
+    q.addBindValue(fid);
+    QVERIFY2(q.exec() && q.next(), qPrintable(q.lastError().text()));
+    QCOMPARE(q.value(0).toInt(), 14642);
+    QCOMPARE(q.value(1).toString(), QString("very high"));
+    QCOMPARE(q.value(2).toString(), QString("www"));
+    QCOMPARE(q.value(3).toString(), QString("1920x1080"));
+    QCOMPARE(q.value(4).toString(), QString("H264/AVC"));
+    QCOMPARE(q.value(5).toInt(), 7972);
+    QCOMPARE(q.value(6).toString(), QString("(HE-)AAC"));
+    QCOMPARE(q.value(7).toInt(), 189);
+    QCOMPARE(q.value(8).toInt(), 1420);
+    QCOMPARE(q.value(9).toString(), QString("test-file.mkv"));
+
+    q.prepare("DELETE FROM `file` WHERE fid = ?");
+    q.addBindValue(fid);
+    q.exec();
+    q.prepare("DELETE FROM `mylist` WHERE lid = ?");
+    q.addBindValue(lid);
+    q.exec();
+    q.prepare("DELETE FROM `packets` WHERE tag = ?");
+    q.addBindValue(tag);
+    q.exec();
+}
+
+void TestAniDBApiCommands::testReducedFileAmaskPreservesEpisodeData()
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    QVERIFY(db.isOpen());
+
+    const int fid = 4299002;
+    const int aid = 20240;
+    const int eid = 317347;
+    const int gid = 99914642;
+    const qint64 size = 1452236191;
+    const QString ed2k = QStringLiteral("39413f5c40a259ca35e995ac69fc016c");
+
+    QSqlQuery q(db);
+    q.prepare("INSERT OR REPLACE INTO `episode` "
+              "(`eid`, `name`, `nameromaji`, `namekanji`, `rating`, `votecount`, `epno`, `last_checked`) "
+              "VALUES (?, 'Keep Me', 'Keep Romaji', 'Keep Kanji', '7', 3, '05', 0)");
+    q.addBindValue(eid);
+    QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+
+    const QString cmd = QString("FILE size=%1&ed2k=%2&fmask=7ff8fff9&amask=000000c0").arg(size).arg(ed2k);
+    q.prepare("INSERT INTO `packets` (`str`) VALUES (?)");
+    q.addBindValue(cmd);
+    QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+    QString tag;
+    q.prepare("SELECT `tag` FROM `packets` WHERE `str` = ? ORDER BY `tag` DESC LIMIT 1");
+    q.addBindValue(cmd);
+    QVERIFY(q.exec() && q.next());
+    tag = q.value(0).toString();
+
+    const QStringList fields = QStringList() << QString::number(fid)
+        << QString::number(aid) << QString::number(eid) << QString::number(gid) << "464479002"
+        << "" << "0" << "4097" << QString::number(size) << ed2k
+        << "acf1581def71ad8acf23b1826b39ded3"
+        << "2b0cfd6b055860259b5363b72d28a5528af00c0d" << "9fa8b1d7"
+        << "very high" << "www" << "(HE-)AAC" << "189" << "H264/AVC" << "7972"
+        << "1920x1080" << "mkv" << "japanese" << "english" << "1420" << ""
+        << "1791244800" << "file.mkv" << "Erai-raws" << "Erai-raws";
+    const QString response = QString("%1 220 FILE\n%2").arg(tag, fields.join("|"));
+    api->ParseMessage(response, "", "");
+
+    q.prepare("SELECT name, nameromaji, namekanji, epno FROM `episode` WHERE eid = ?");
+    q.addBindValue(eid);
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toString(), QString("Keep Me"));
+    QCOMPARE(q.value(1).toString(), QString("Keep Romaji"));
+    QCOMPARE(q.value(2).toString(), QString("Keep Kanji"));
+    QCOMPARE(q.value(3).toString(), QString("05"));
+
+    q.prepare("SELECT quality, filename FROM `file` WHERE fid = ?");
+    q.addBindValue(fid);
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toString(), QString("very high"));
+    QCOMPARE(q.value(1).toString(), QString("file.mkv"));
+
+    q.prepare("SELECT COUNT(*) FROM `packets` WHERE `str` LIKE ?");
+    q.addBindValue(QString("EPISODE eid=%1").arg(eid));
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toInt(), 0);
+
+    q.prepare("DELETE FROM `file` WHERE fid = ?"); q.addBindValue(fid); q.exec();
+    q.prepare("DELETE FROM `episode` WHERE eid = ?"); q.addBindValue(eid); q.exec();
+    q.prepare("DELETE FROM `group` WHERE gid = ?"); q.addBindValue(gid); q.exec();
+    q.prepare("DELETE FROM `packets` WHERE tag = ?"); q.addBindValue(tag); q.exec();
 }
 
 QTEST_MAIN(TestAniDBApiCommands)

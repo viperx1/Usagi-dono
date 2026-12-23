@@ -122,6 +122,7 @@ private:
 
 	QString lastSentPacket;
 	QString currentTag; // Track the tag of the currently pending request
+	bool m_incompleteFileRepairAttempted = false;
 	
 	// Truncated response handling - manages state for multi-part AniDB API responses
 	TruncatedResponseInfo truncatedResponse;
@@ -345,6 +346,7 @@ public:
     QString MylistDel(int lid);
     QString Mylist(int lid = -1);
     QString File(qint64, QString);
+    int queueIncompleteFileRepairs();
 	QString PushAck(int nid);
 	QString NotifyEnable();
 	QString NotifyGet(int nid);

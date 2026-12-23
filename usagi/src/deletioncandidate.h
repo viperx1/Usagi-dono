@@ -39,6 +39,13 @@ struct DeletionCandidate {
     int gid             = -1;    ///< AniDB group id for the file
     QString groupName;           ///< Group name for display/logging
     QString quality;             ///< AniDB file quality string
+    QString source;              ///< AniDB file source string
+    QString resolution;          ///< Video resolution (e.g. 1920x1080)
+    QString videoCodec;          ///< Video codec
+    int videoBitrate    = 0;     ///< Video bitrate (kbps)
+    QString audioCodec;          ///< Audio codec
+    int audioBitrate    = 0;     ///< Audio bitrate (kbps)
+    int length          = 0;     ///< Duration in seconds
     QString audioLang;           ///< Audio language field
     QString subLang;             ///< Subtitle language field
     int state           = 0;     ///< AniDB file state bits

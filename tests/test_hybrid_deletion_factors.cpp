@@ -45,6 +45,9 @@ private slots:
     void testDeletedMylistStateIsNotTreatedAsLocalAlternative();
     void testAnimeLockProtectsLastRemainingFileWithStaleCache();
     void testEpisodeLockProtectsFileWithStaleCache();
+    void testQualityComparisonUsesOrderedQualityRank();
+    void testMissingQualityIsNotLowerQualityDuplicate();
+    void testCandidateDisplayMetadataUsesTitleFallback();
 
 private:
     void insertAnime(int aid, int eptotal, int prequel = 0, int sequel = 0);
@@ -66,7 +69,9 @@ void TestHybridDeletionFactors::initTestCase()
                     "aid INTEGER PRIMARY KEY, nameromaji TEXT, eptotal INTEGER, episodes INTEGER, "
                     "hidden INTEGER DEFAULT 0, relaidlist TEXT, relaidtype TEXT)"),
              qPrintable(q.lastError().text()));
-    QVERIFY2(q.exec("CREATE TABLE episode (eid INTEGER PRIMARY KEY, epno TEXT)"),
+    QVERIFY2(q.exec("CREATE TABLE episode (eid INTEGER PRIMARY KEY, epno TEXT, name TEXT, nameromaji TEXT)"),
+             qPrintable(q.lastError().text()));
+    QVERIFY2(q.exec("CREATE TABLE anime_titles (aid INTEGER, type INTEGER, language TEXT, title TEXT)"),
              qPrintable(q.lastError().text()));
     QVERIFY2(q.exec("CREATE TABLE local_files (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE)"),
              qPrintable(q.lastError().text()));
@@ -74,6 +79,7 @@ void TestHybridDeletionFactors::initTestCase()
                     "fid INTEGER PRIMARY KEY, state INTEGER DEFAULT 0, quality TEXT, "
                     "lang_dub TEXT, lang_sub TEXT, gid INTEGER DEFAULT 0, size BIGINT DEFAULT 0, "
                     "bitrate_video INTEGER DEFAULT 0, resolution TEXT, codec_video TEXT, "
+                    "source TEXT, codec_audio TEXT, bitrate_audio INTEGER DEFAULT 0, "
                     "length INTEGER DEFAULT 0)"),
              qPrintable(q.lastError().text()));
     QVERIFY2(q.exec("CREATE TABLE `group` (gid INTEGER PRIMARY KEY, name TEXT)"),
@@ -122,6 +128,7 @@ void TestHybridDeletionFactors::cleanup()
     q.exec("DELETE FROM `group`");
     q.exec("DELETE FROM group_preferences");
     q.exec("DELETE FROM deletion_locks");
+    q.exec("DELETE FROM anime_titles");
 }
 
 void TestHybridDeletionFactors::insertAnime(int aid, int eptotal, int prequel, int sequel)
@@ -697,6 +704,92 @@ void TestHybridDeletionFactors::testEpisodeLockProtectsFileWithStaleCache()
     QCOMPARE(candidate.tier, static_cast<int>(DeletionTier::PROTECTED));
     QVERIFY(candidate.locked);
     QVERIFY(candidate.reason.contains("Episode locked"));
+}
+
+void TestHybridDeletionFactors::testQualityComparisonUsesOrderedQualityRank()
+{
+    insertAnime(80, 12);
+    insertFile(1, 80, 801, 1101, 200LL * 1024 * 1024, "/test/q1-a.mkv", 1);
+    insertFile(2, 80, 801, 1102, 200LL * 1024 * 1024, "/test/q1-b.mkv", 1);
+    insertFile(3, 80, 802, 1103, 200LL * 1024 * 1024, "/test/q2-a.mkv", 2);
+    insertFile(4, 80, 802, 1104, 200LL * 1024 * 1024, "/test/q2-b.mkv", 2);
+
+    QSqlQuery q(QSqlDatabase::database());
+    // Lexically "very low" > "medium", but medium is the better quality.
+    QVERIFY(q.exec("UPDATE file SET quality = 'medium' WHERE fid = 1101"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very low' WHERE fid = 1102"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'low' WHERE fid = 1103"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid = 1104"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate mediumFile = classifier.classify(1);
+    QVERIFY(mediumFile.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QVERIFY(mediumFile.replacementLid != 2);
+
+    const DeletionCandidate lowFile = classifier.classify(3);
+    QCOMPARE(lowFile.tier, static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QCOMPARE(lowFile.replacementLid, 4);
+    QVERIFY(lowFile.reason.contains("low"));
+    QVERIFY(lowFile.reason.contains("very high"));
+}
+
+void TestHybridDeletionFactors::testMissingQualityIsNotLowerQualityDuplicate()
+{
+    insertAnime(81, 12);
+    insertFile(1, 81, 811, 1111, 200LL * 1024 * 1024, "/test/missing-q-a.mkv", 1);
+    insertFile(2, 81, 811, 1112, 200LL * 1024 * 1024, "/test/missing-q-b.mkv", 1);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE file SET quality = '' WHERE fid = 1111"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high' WHERE fid = 1112"));
+    QVERIFY(q.exec("UPDATE mylist SET viewed = 0"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate missing = classifier.classify(1);
+    QVERIFY(missing.tier != static_cast<int>(DeletionTier::LOW_QUALITY_DUPLICATE));
+    QVERIFY(missing.replacementLid != 2);
+}
+
+void TestHybridDeletionFactors::testCandidateDisplayMetadataUsesTitleFallback()
+{
+    insertAnime(82, 12);
+    insertFile(1, 82, 821, 1121, 1452236190LL, "/test/meta.mkv", 1, 7972,
+               "1920x1080", "H264/AVC", 1420);
+
+    QSqlQuery q(QSqlDatabase::database());
+    QVERIFY(q.exec("UPDATE anime SET nameromaji = NULL WHERE aid = 82"));
+    QVERIFY(q.exec("INSERT INTO anime_titles (aid, type, language, title) "
+                   "VALUES (82, 1, 'x-jat', 'Fallback Title')"));
+    QVERIFY(q.exec("UPDATE episode SET epno = 'S1', name = 'Season 1 Recap', "
+                   "nameromaji = 'Tokubetsu Soushuuhen' WHERE eid = 821"));
+    QVERIFY(q.exec("UPDATE file SET quality = 'very high', source = 'www', "
+                   "codec_audio = '(HE-)AAC', bitrate_audio = 189 WHERE fid = 1121"));
+
+    DeletionLockManager lockManager;
+    FactorWeightLearner learner;
+    WatchSessionManager sessionManager;
+    HybridDeletionClassifier classifier(lockManager, learner, sessionManager);
+
+    const DeletionCandidate c = classifier.classify(1);
+    QCOMPARE(c.animeName, QString("Fallback Title"));
+    QCOMPARE(c.episodeLabel, QString("Ep S1 - Season 1 Recap"));
+    QCOMPARE(c.quality, QString("very high"));
+    QCOMPARE(c.source, QString("www"));
+    QCOMPARE(c.resolution, QString("1920x1080"));
+    QCOMPARE(c.videoCodec, QString("H264/AVC"));
+    QCOMPARE(c.videoBitrate, 7972);
+    QCOMPARE(c.audioCodec, QString("(HE-)AAC"));
+    QCOMPARE(c.audioBitrate, 189);
+    QCOMPARE(c.length, 1420);
 }
 
 QTEST_MAIN(TestHybridDeletionFactors)

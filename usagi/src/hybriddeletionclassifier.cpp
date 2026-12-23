@@ -44,6 +44,32 @@ int parseEpisodeNumber(const QString &epno)
     if (!match.hasMatch()) return 0;
     return match.captured(1).toInt();
 }
+
+// AniDB quality is an ordered enum, not a string to compare lexically.
+// Returns -1 when the quality is unknown/missing so incomplete metadata is
+// never treated as evidence that a file is lower quality than another.
+int qualityScore(const QString &quality)
+{
+    const QString q = quality.toLower().trimmed();
+    if (q == "very high") return 5;
+    if (q == "high") return 4;
+    if (q == "medium") return 3;
+    if (q == "low") return 2;
+    if (q == "very low") return 1;
+    if (q == "corrupted" || q == "eyecancer") return 0;
+    return -1;
+}
+
+QString episodeLabelFor(const QString &epnoRaw, const QString &nameRaw)
+{
+    const QString epno = epnoRaw.trimmed();
+    const QString name = nameRaw.trimmed();
+    if (!epno.isEmpty()) {
+        return name.isEmpty() ? QString("Ep %1").arg(epno)
+                              : QString("Ep %1 - %2").arg(epno, name);
+    }
+    return name;
+}
 }
 
 void HybridDeletionClassifier::refreshCaches() const
@@ -180,19 +206,29 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
         return c;
     }
 
+    const QString animeTitleExpr = QStringLiteral(
+        "COALESCE(NULLIF(a.nameromaji, ''), "
+        "(SELECT t.title FROM anime_titles t WHERE t.aid = a.aid "
+        "ORDER BY CASE WHEN t.type = 1 AND t.language = 'x-jat' THEN 0 "
+        "WHEN t.type = 1 THEN 1 "
+        "WHEN t.type = 4 AND t.language = 'en' THEN 2 "
+        "WHEN t.type = 2 AND t.language = 'x-jat' THEN 3 "
+        "WHEN t.type = 4 THEN 4 "
+        "WHEN t.type = 2 THEN 5 ELSE 6 END, t.title LIMIT 1), '')");
     QSqlQuery q(db);
-    q.prepare("SELECT m.aid, m.eid, lf.path, a.nameromaji, "
+    q.prepare(QString("SELECT m.aid, m.eid, lf.path, %1, "
               "m.deletion_locked, a.hidden, m.viewed, "
               "f.fid, f.state, f.quality, f.lang_dub, f.lang_sub, "
               "f.gid, g.name, f.size, e.epno, "
-              "f.bitrate_video, f.resolution, f.codec_video, f.length, m.state "
+              "f.bitrate_video, f.resolution, f.codec_video, f.length, m.state, "
+              "f.source, f.codec_audio, f.bitrate_audio, e.name, e.nameromaji "
               "FROM mylist m "
               "LEFT JOIN local_files lf ON lf.id = m.local_file "
               "LEFT JOIN anime a ON a.aid = m.aid "
               "LEFT JOIN file f ON f.fid = m.fid "
               "LEFT JOIN `group` g ON g.gid = f.gid "
               "LEFT JOIN episode e ON e.eid = m.eid "
-              "WHERE m.lid = :lid");
+              "WHERE m.lid = :lid").arg(animeTitleExpr));
     q.bindValue(":lid", lid);
     if (!q.exec() || !q.next()) {
         LOG(QString("HybridDeletionClassifier: classify query failed for lid=%1: %2")
@@ -222,6 +258,11 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
     const QString codec      = q.value(18).toString();
     const qint64 lengthSecs  = q.value(19).toLongLong();
     const int mylistState    = q.value(20).toInt();
+    const QString source     = q.value(21).toString();
+    const QString audioCodec = q.value(22).toString();
+    const int audioBitrate   = q.value(23).toInt();
+    QString episodeName      = q.value(24).toString().trimmed();
+    if (episodeName.isEmpty()) episodeName = q.value(25).toString().trimmed();
 
     // Watched status comes from the episode, never from an individual file's
     // mylist.viewed flag (duplicate releases can have divergent flags).
@@ -229,25 +270,41 @@ DeletionCandidate HybridDeletionClassifier::classify(int lid) const
         ? m_episodeWatched.contains(c.eid)
         : (fileViewed > 0);
 
-    c.gid        = gid;
-    c.groupName  = groupName;
-    c.quality    = quality;
-    c.audioLang  = audioLang;
-    c.subLang    = subLang;
-    c.state      = state;
-    c.fileSize   = fileSize;
+    c.gid          = gid;
+    c.groupName    = groupName;
+    c.quality      = quality;
+    c.source       = source;
+    c.resolution   = resolution;
+    c.videoCodec   = codec;
+    c.videoBitrate = bitrateKbps;
+    c.audioCodec   = audioCodec;
+    c.audioBitrate = audioBitrate;
+    c.length       = static_cast<int>(lengthSecs);
+    c.audioLang    = audioLang;
+    c.subLang      = subLang;
+    c.state        = state;
+    c.fileSize     = fileSize;
+    c.episodeLabel = episodeLabelFor(epno, episodeName);
     auto attachMeta = [&c](DeletionCandidate cand) {
-        cand.aid       = c.aid;
-        cand.eid       = c.eid;
-        cand.filePath  = c.filePath;
-        cand.animeName = c.animeName;
-        cand.gid       = c.gid;
-        cand.groupName = c.groupName;
-        cand.quality   = c.quality;
-        cand.audioLang = c.audioLang;
-        cand.subLang   = c.subLang;
-        cand.state     = c.state;
-        cand.fileSize  = c.fileSize;
+        cand.aid          = c.aid;
+        cand.eid          = c.eid;
+        cand.filePath     = c.filePath;
+        cand.animeName    = c.animeName;
+        cand.episodeLabel = c.episodeLabel;
+        cand.gid          = c.gid;
+        cand.groupName    = c.groupName;
+        cand.quality      = c.quality;
+        cand.source       = c.source;
+        cand.resolution   = c.resolution;
+        cand.videoCodec   = c.videoCodec;
+        cand.videoBitrate = c.videoBitrate;
+        cand.audioCodec   = c.audioCodec;
+        cand.audioBitrate = c.audioBitrate;
+        cand.length       = c.length;
+        cand.audioLang    = c.audioLang;
+        cand.subLang      = c.subLang;
+        cand.state        = c.state;
+        cand.fileSize     = c.fileSize;
         return cand;
     };
 
@@ -589,6 +646,11 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
 
     if (viewed > 0) return c;  // Watched files don't qualify for T1
 
+    const int ownQualityScore = qualityScore(quality);
+    if (ownQualityScore < 0) {
+        return c;  // Missing quality metadata is not proof of low quality
+    }
+
     // Check for higher-quality local file for the same episode
     const auto alternatives = m_episodeAlternatives.value(eid);
     for (const EpisodeAlternative &alt : alternatives) {
@@ -598,11 +660,13 @@ DeletionCandidate HybridDeletionClassifier::classifyTier1(int lid, int eid, int 
         if (isPreferredOverAlternative(gid, alt.gid)) {
             continue;
         }
-        if (alt.quality > quality) {
+        const int altQualityScore = qualityScore(alt.quality);
+        if (altQualityScore > ownQualityScore) {
             c.tier = DeletionTier::LOW_QUALITY_DUPLICATE;
             c.replacementLid  = alt.lid;
             c.replacementPath = alt.path;
-            c.reason = QString("Lower quality duplicate (quality: %1)").arg(quality);
+            c.reason = QString("Lower quality duplicate (quality: %1 -> %2)")
+                .arg(quality, alt.quality);
             c.learnedScore = 0.0;
             return c;
         }

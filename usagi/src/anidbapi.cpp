@@ -600,6 +600,9 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 		SID = token.first();
 		loggedin = 1;
 		emit notifyLoggedIn(Tag, 200);
+
+		// Re-fetch file rows left incomplete by older 310 responses.
+		queueIncompleteFileRepairs();
 		
 		// Check if calendar needs updating after successful login
 		checkCalendarIfNeeded();
@@ -608,6 +611,9 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 		SID = token.first();
 		loggedin = 1;
 		emit notifyLoggedIn(Tag, 201);
+
+		// Re-fetch file rows left incomplete by older 310 responses.
+		queueIncompleteFileRepairs();
 		
 		// Check if calendar needs updating after successful login
 		checkCalendarIfNeeded();
@@ -811,34 +817,39 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 		// Store all parsed data
 		storeFileData(fileInfo);
 		
-		if(animeInfo.isValid() || fileInfo.animeId() > 0)
+		// Only store the related rows whose fields were actually requested.
+		// A reduced amask (for example a file refresh whose anime/episode are
+		// already known) omits those fields, so storing the empty parsed
+		// structures would overwrite existing episode metadata with blanks.
+		const unsigned int animeDataMask =
+			aEPISODE_TOTAL | aEPISODE_LAST | aANIME_YEAR | aANIME_TYPE |
+			aANIME_RELATED_LIST | aANIME_RELATED_TYPE | aANIME_CATAGORY |
+			aANIME_NAME_ROMAJI | aANIME_NAME_KANJI | aANIME_NAME_ENGLISH |
+			aANIME_NAME_OTHER | aANIME_NAME_SHORT | aANIME_SYNONYMS;
+		const unsigned int episodeDataMask =
+			aEPISODE_NUMBER | aEPISODE_NAME | aEPISODE_NAME_ROMAJI |
+			aEPISODE_NAME_KANJI | aEPISODE_RATING | aEPISODE_VOTE_COUNT;
+		const unsigned int groupDataMask = aGROUP_NAME | aGROUP_NAME_SHORT;
+
+		if((amask & animeDataMask) != 0 && fileInfo.animeId() > 0)
 		{
-			// Ensure AID is set from file data
-			if(!animeInfo.isValid()) {
-				animeInfo.setAnimeId(fileInfo.animeId());
-			} else if(animeInfo.animeId() == 0) {
+			if(animeInfo.animeId() == 0) {
 				animeInfo.setAnimeId(fileInfo.animeId());
 			}
 			storeAnimeData(animeInfo);
 		}
-		
-		if(episodeInfo.isValid() || fileInfo.episodeId() > 0)
+
+		if((amask & episodeDataMask) != 0 && fileInfo.episodeId() > 0)
 		{
-			// Ensure EID is set from file data
-			if(!episodeInfo.isValid()) {
-				episodeInfo.setEpisodeId(fileInfo.episodeId());
-			} else if(episodeInfo.episodeId() == 0) {
+			if(episodeInfo.episodeId() == 0) {
 				episodeInfo.setEpisodeId(fileInfo.episodeId());
 			}
 			storeEpisodeData(episodeInfo);
 		}
-		
-		if(groupInfo.isValid() || fileInfo.groupId() > 0)
+
+		if((amask & groupDataMask) != 0 && fileInfo.groupId() > 0)
 		{
-			// Ensure GID is set from file data
-			if(!groupInfo.isValid()) {
-				groupInfo.setGroupId(fileInfo.groupId());
-			} else if(groupInfo.groupId() == 0) {
+			if(groupInfo.groupId() == 0) {
 				groupInfo.setGroupId(fileInfo.groupId());
 			}
 			storeGroupData(groupInfo);
@@ -1268,11 +1279,13 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 					}
 				}
 				
-				// Insert or update file entry (so we can look up by ed2k later)
+				// Insert or update file entry (so we can look up by ed2k later).
+				// A 310 response only carries identifiers, so it must never
+				// replace a complete file row written by a 220 FILE response.
 				if(!fid.isEmpty() && !ed2k.isEmpty() && !sizeStr.isEmpty())
 				{
 					QSqlQuery fileQuery(db);
-					fileQuery.prepare("INSERT OR REPLACE INTO `file` (`fid`, `aid`, `eid`, `gid`, `size`, `ed2k`) VALUES (?, ?, ?, ?, ?, ?)");
+					fileQuery.prepare("INSERT OR IGNORE INTO `file` (`fid`, `aid`, `eid`, `gid`, `size`, `ed2k`) VALUES (?, ?, ?, ?, ?, ?)");
 					fileQuery.addBindValue(fid);
 					fileQuery.addBindValue(aid);
 					fileQuery.addBindValue(eid);
@@ -1282,7 +1295,28 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 					
 					if(fileQuery.exec())
 					{
-						LOG(QString("Stored file entry from 310 response - fid=%1, ed2k=%2").arg(fid).arg(ed2k));
+						QSqlQuery updateQuery(db);
+						updateQuery.prepare("UPDATE `file` SET "
+							"`aid` = CASE WHEN `aid` IS NULL OR `aid` = 0 THEN ? ELSE `aid` END, "
+							"`eid` = CASE WHEN `eid` IS NULL OR `eid` = 0 THEN ? ELSE `eid` END, "
+							"`gid` = CASE WHEN `gid` IS NULL OR `gid` = 0 THEN ? ELSE `gid` END, "
+							"`size` = CASE WHEN `size` IS NULL OR `size` = 0 THEN ? ELSE `size` END, "
+							"`ed2k` = CASE WHEN `ed2k` IS NULL OR `ed2k` = '' THEN ? ELSE `ed2k` END "
+							"WHERE `fid` = ?");
+						updateQuery.addBindValue(aid);
+						updateQuery.addBindValue(eid);
+						updateQuery.addBindValue(gid);
+						updateQuery.addBindValue(sizeStr);
+						updateQuery.addBindValue(ed2k);
+						updateQuery.addBindValue(fid);
+						if(updateQuery.exec())
+						{
+							LOG(QString("Stored file entry from 310 response - fid=%1, ed2k=%2").arg(fid).arg(ed2k));
+						}
+						else
+						{
+							LOG("Failed to update file entry from 310 response: " + updateQuery.lastError().text());
+						}
 					}
 					else
 					{
@@ -2088,7 +2122,8 @@ QString AniDBApi::File(qint64 size, QString ed2k)
 {
 	// Check if file already exists in database
 	QSqlQuery checkQuery(db);
-	checkQuery.prepare("SELECT fid, aid, eid, gid FROM `file` WHERE size = ? AND ed2k = ?");
+	checkQuery.prepare("SELECT fid, aid, eid, gid, COALESCE(quality, ''), COALESCE(filename, '') "
+	                   "FROM `file` WHERE size = ? AND ed2k = ?");
 	checkQuery.addBindValue(size);
 	checkQuery.addBindValue(ed2k);
 	
@@ -2111,6 +2146,9 @@ QString AniDBApi::File(qint64 size, QString ed2k)
 		int aid = checkQuery.value(1).toInt();
 		int eid = checkQuery.value(2).toInt();
 		int gid = checkQuery.value(3).toInt();
+		const QString existingQuality = checkQuery.value(4).toString().trimmed();
+		const QString existingFilename = checkQuery.value(5).toString().trimmed();
+		const bool fileDataMissing = existingQuality.isEmpty() || existingFilename.isEmpty();
 		
 		Logger::log(QString("[AniDB File] File already in database (fid=%1) - checking for missing data").arg(fid), __FILE__, __LINE__);
 		
@@ -2159,11 +2197,25 @@ QString AniDBApi::File(qint64 size, QString ed2k)
 			}
 		}
 		
-		// If all data exists, we don't need to request anything
+		// If all related data exists and the file row itself is complete,
+		// we don't need to request anything. An incomplete file row (for
+		// example one overwritten by an old 310 response) must still be
+		// refreshed.
 		if(amask == 0)
 		{
-			Logger::log("[AniDB File] All data already in database - skipping API request", __FILE__, __LINE__);
-			return GetTag(""); // Return empty tag to indicate no request was made
+			if(!fileDataMissing)
+			{
+				Logger::log("[AniDB File] All data already in database - skipping API request", __FILE__, __LINE__);
+				return GetTag(""); // Return empty tag to indicate no request was made
+			}
+			// Keep a non-zero amask so the request is valid; the response
+			// parser consumes and ignores this single token.
+			amask = aDATE_AID_RECORD_UPDATED;
+			Logger::log(QString("[AniDB File] File metadata incomplete for fid=%1 - requesting FILE data refresh").arg(fid), __FILE__, __LINE__);
+		}
+		else if(fileDataMissing)
+		{
+			Logger::log(QString("[AniDB File] File metadata incomplete for fid=%1 - requesting FILE data refresh").arg(fid), __FILE__, __LINE__);
 		}
 	}
 	
@@ -2178,6 +2230,93 @@ QString AniDBApi::File(qint64 size, QString ed2k)
 	}
 //	Send(a, "", "zzz");
 	return GetTag(msg);
+}
+
+int AniDBApi::queueIncompleteFileRepairs()
+{
+	if(m_incompleteFileRepairAttempted)
+	{
+		return 0;
+	}
+	m_incompleteFileRepairAttempted = true;
+	if(!db.isValid() || !db.isOpen())
+	{
+		return 0;
+	}
+
+	QList<int> blankEpisodes;
+	{
+		QSqlQuery q(db);
+		if(!q.exec("SELECT DISTINCT m.eid FROM `mylist` m "
+		           "JOIN `episode` e ON e.eid = m.eid "
+		           "WHERE m.state != 3 AND m.eid > 0 "
+		           "AND (TRIM(COALESCE(e.epno, '')) = '' "
+		           "     OR (TRIM(COALESCE(e.name, '')) = '' AND TRIM(COALESCE(e.nameromaji, '')) = '')) "
+		           "ORDER BY e.last_checked ASC LIMIT 500"))
+		{
+			LOG(QString("[AniDB Repair] Failed to scan incomplete episode rows: %1").arg(q.lastError().text()));
+			return 0;
+		}
+		while(q.next())
+		{
+			blankEpisodes.append(q.value(0).toInt());
+		}
+	}
+
+	QList<QPair<qint64, QString>> pending;
+	{
+		QSqlQuery q(db);
+		if(!q.exec("SELECT DISTINCT f.size, f.ed2k FROM `file` f "
+		           "JOIN (SELECT DISTINCT fid FROM `mylist` WHERE state != 3) active ON active.fid = f.fid "
+		           "WHERE (f.quality IS NULL OR TRIM(f.quality) = '' OR f.filename IS NULL OR TRIM(f.filename) = '') "
+		           "AND f.size > 0 AND f.ed2k IS NOT NULL AND TRIM(f.ed2k) != '' "
+		           "ORDER BY f.fid DESC LIMIT 500"))
+		{
+			LOG(QString("[AniDB Repair] Failed to scan incomplete file rows: %1").arg(q.lastError().text()));
+			return 0;
+		}
+		while(q.next())
+		{
+			pending.append(qMakePair(q.value(0).toLongLong(), q.value(1).toString()));
+		}
+	}
+
+	int queuedEpisodes = 0;
+	int queued = 0;
+	const bool useTransaction = db.transaction();
+	for(int eid : std::as_const(blankEpisodes))
+	{
+		// The regular episode cache would skip a recently checked row even
+		// though it is blank; clear the timestamp so the repair re-fetches it.
+		QSqlQuery resetQuery(db);
+		resetQuery.prepare("UPDATE `episode` SET `last_checked` = 0 WHERE `eid` = ?");
+		resetQuery.addBindValue(eid);
+		resetQuery.exec();
+		const QString tag = Episode(eid);
+		if(!tag.isEmpty() && tag != "0")
+		{
+			++queuedEpisodes;
+		}
+	}
+	for(const auto &entry : std::as_const(pending))
+	{
+		const QString tag = File(entry.first, entry.second);
+		if(!tag.isEmpty() && tag != "0")
+		{
+			++queued;
+		}
+	}
+	if(useTransaction)
+	{
+		if(!db.commit())
+		{
+			db.rollback();
+			LOG(QString("[AniDB Repair] Failed to commit queued repairs: %1").arg(db.lastError().text()));
+		}
+	}
+	LOG(QString("[AniDB Repair] Queued metadata refresh for %1 incomplete episode(s) and %2 incomplete file row(s)")
+		.arg(queuedEpisodes).arg(queued));
+	return queuedEpisodes + queued;
 }
 
 QString AniDBApi::Mylist(int lid)

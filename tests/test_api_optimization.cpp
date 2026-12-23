@@ -58,6 +58,9 @@ private slots:
     void testEpisodeCommandRequestsWhenPartialData();
     void testAnimeCommandExcludesNameFields();
     void testAnimeCommandForceBypassesCache();
+    void testIncompleteFileMetadataStillRequestsFileData();
+    void testCompleteFileMetadataSkipsFileRequest();
+    void testQueueIncompleteFileRepairsQueuesActiveRows();
 
 private:
     TestableAniDBApi* api;
@@ -424,6 +427,66 @@ void TestApiOptimization::testEpisodeCommandRequestsWhenPartialData()
     QVERIFY(!cmd.isEmpty());
     QVERIFY(cmd.contains("EPISODE"));
     QVERIFY(cmd.contains(QString("eid=%1").arg(eid)));
+}
+
+void TestApiOptimization::testIncompleteFileMetadataStillRequestsFileData()
+{
+    clearPackets();
+    qint64 size = 222333;
+    QString ed2k = "incompletefilemetadata1234567890";
+    insertTestFile(500, size, ed2k, 1, 2, 3);
+    insertTestAnime(1);
+    insertTestEpisode(2);
+    insertTestGroup(3);
+
+    // Existing row has no quality/filename metadata (legacy 310 wipe).
+    (void)api->File(size, ed2k);
+    QString cmd = getLastPacketCommand();
+    QVERIFY(!cmd.isEmpty());
+    QVERIFY(cmd.startsWith("FILE "));
+    QVERIFY(cmd.contains(QString("size=%1").arg(size)));
+    QVERIFY(cmd.contains(QString("ed2k=%1").arg(ed2k)));
+}
+
+void TestApiOptimization::testCompleteFileMetadataSkipsFileRequest()
+{
+    clearPackets();
+    qint64 size = 222444;
+    QString ed2k = "completefilemetadata123456789012";
+    insertTestFile(501, size, ed2k, 1, 2, 3);
+    insertTestAnime(1);
+    insertTestEpisode(2);
+    insertTestGroup(3);
+
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery query(db);
+    query.prepare("UPDATE `file` SET quality = 'very high', filename = 'complete.mkv' WHERE fid = 501");
+    QVERIFY(query.exec());
+
+    (void)api->File(size, ed2k);
+    QVERIFY(getLastPacketCommand().isEmpty());
+}
+
+void TestApiOptimization::testQueueIncompleteFileRepairsQueuesActiveRows()
+{
+    clearPackets();
+    qint64 size = 222555;
+    QString ed2k = "repairincompletefile12345678901";
+    insertTestFile(502, size, ed2k, 1, 2, 3);
+
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery query(db);
+    query.prepare("INSERT OR REPLACE INTO `mylist` (lid, fid, aid, eid, state) VALUES (700, 502, 1, 2, 1)");
+    QVERIFY(query.exec());
+
+    const int queued = api->queueIncompleteFileRepairs();
+    QCOMPARE(queued, 1);
+    const QString cmd = getLastPacketCommand();
+    QVERIFY(cmd.contains("FILE "));
+    QVERIFY(cmd.contains(QString("size=%1").arg(size)));
+
+    query.prepare("DELETE FROM `mylist` WHERE lid = 700");
+    query.exec();
 }
 
 QTEST_MAIN(TestApiOptimization)
