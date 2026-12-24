@@ -542,6 +542,61 @@ int AniDBApi::CreateSocket()
 	return 1;
 }
 
+void AniDBApi::handleAnimePacketReply(const QString& tag, const QString& replyId)
+{
+	if (tag.isEmpty() || tag == "0") {
+		return;
+	}
+	
+	QSqlQuery packetQuery(db);
+	packetQuery.prepare("SELECT `str`, `retry_count` FROM `packets` WHERE `tag` = ?");
+	packetQuery.addBindValue(tag);
+	if (!packetQuery.exec() || !packetQuery.next()) {
+		return;
+	}
+	
+	const QString cmd = packetQuery.value(0).toString().trimmed();
+	if (!cmd.startsWith("ANIME ", Qt::CaseInsensitive)) {
+		return;
+	}
+	
+	static const QRegularExpression aidRegex("(?:^|[&\\s])aid=(\\d+)");
+	const QRegularExpressionMatch aidMatch = aidRegex.match(cmd);
+	if (!aidMatch.hasMatch()) {
+		return;
+	}
+	const int aid = aidMatch.captured(1).toInt();
+	const int retryCount = packetQuery.value(1).toInt();
+	constexpr int MAX_ANIME_RETRIES = 3;
+	const bool authFailure = (replyId == "501" || replyId == "403");
+	
+	if (authFailure && retryCount < MAX_ANIME_RETRIES) {
+		QSqlQuery updateQuery(db);
+		updateQuery.prepare("UPDATE `packets` SET `processed` = 0, `got_reply` = 0, `reply` = NULL, `retry_count` = ? WHERE `tag` = ?");
+		updateQuery.addBindValue(retryCount + 1);
+		updateQuery.addBindValue(tag);
+		if (updateQuery.exec()) {
+			Logger::log(QString("[AniDB Retry] Requeued ANIME request for AID %1 after reply %2 (attempt %3/%4)")
+				.arg(aid).arg(replyId).arg(retryCount + 1).arg(MAX_ANIME_RETRIES), __FILE__, __LINE__);
+		}
+		return;
+	}
+	
+	QSqlQuery failQuery(db);
+	failQuery.prepare("UPDATE `packets` SET `processed` = 1, `got_reply` = 1, `reply` = ? WHERE `tag` = ?");
+	failQuery.addBindValue(replyId);
+	failQuery.addBindValue(tag);
+	failQuery.exec();
+	
+	{
+		QMutexLocker locker(&s_animeRequestMutex);
+		s_animeRequestInFlight.remove(aid);
+	}
+	Logger::log(QString("[AniDB API] ANIME request for AID %1 failed with reply %2 - cleared request guard")
+		.arg(aid).arg(replyId), __FILE__, __LINE__);
+	emit notifyAnimeRequestFailed(aid, replyId.toInt());
+}
+
 QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyToMsg, bool isTruncated)
 {
 	if(Message.length() == 0)
@@ -1981,6 +2036,7 @@ emit notifyMylistAdd(Tag, 311);
 	else if(ReplyID == "500"){ // 500 LOGIN FAILED
 	}
 	else if(ReplyID == "501"){ // 501 LOGIN FIRST
+		loggedin = 0;
 		Auth();
 //		Send(ReplyToMsg, "", Tag);
 	}
@@ -2020,6 +2076,11 @@ emit notifyMylistAdd(Tag, 311);
     else
     {
         Logger::log("[AniDB Error] ParseMessage - UNSUPPORTED ReplyID: " + ReplyID + " Tag: " + Tag, __FILE__, __LINE__);
+    }
+    
+    if (ReplyID != "230")
+    {
+        handleAnimePacketReply(Tag, ReplyID);
     }
     waitingForReply.stopWaiting();
     currentTag = ""; // Reset current tag when response is received
@@ -3336,13 +3397,15 @@ int AniDBApi::SendPacket()
             // Max retries reached, mark as failed
             Logger::log("[AniDB Error] Maximum retries (" + QString::number(MAX_RETRIES) + ") reached for Tag: " + currentTag + " - Giving up", __FILE__, __LINE__);
             
+            const QString failedTag = currentTag;
             QSqlQuery failQuery(db);
             failQuery.prepare("UPDATE `packets` SET `got_reply` = 1, `reply` = 'TIMEOUT' WHERE `tag` = ?");
-            failQuery.addBindValue(currentTag);
+            failQuery.addBindValue(failedTag);
             if(!failQuery.exec())
             {
-                Logger::log("[AniDB Error] Failed to mark packet as timed out - Tag: " + currentTag, __FILE__, __LINE__);
+                Logger::log("[AniDB Error] Failed to mark packet as timed out - Tag: " + failedTag, __FILE__, __LINE__);
             }
+            handleAnimePacketReply(failedTag, "TIMEOUT");
             
             // Reset waiting state to continue processing queue
             waitingForReply.stopWaiting();

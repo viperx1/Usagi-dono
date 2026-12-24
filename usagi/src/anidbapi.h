@@ -482,6 +482,10 @@ public:
 private:
 	// Helper method for saving settings to database
 	void saveSetting(const QString& name, const QString& value);
+
+	// Handle a non-230 reply for an ANIME packet: requeue auth failures
+	// (501/403) and otherwise clear in-flight guards and notify failure.
+	void handleAnimePacketReply(const QString& tag, const QString& replyId);
 	
 public:
     /* Settings End === */
@@ -534,6 +538,7 @@ signals:
 	void notifyExportNoSuchTemplate(QString tag);
 	void notifyEpisodeUpdated(int eid, int aid);
 	void notifyAnimeUpdated(int aid);
+	void notifyAnimeRequestFailed(int aid, int replyId);
 };
 
 #endif // ANIDBAPI_H

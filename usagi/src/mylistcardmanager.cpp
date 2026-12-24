@@ -1306,6 +1306,20 @@ void MyListCardManager::onAnimeUpdated(int aid)
     
 }
 
+void MyListCardManager::onAnimeRequestFailed(int aid, int replyId)
+{
+    {
+        QMutexLocker locker(&m_mutex);
+        m_animeMetadataRequested.remove(aid);
+    }
+    {
+        QMutexLocker globalLocker(&s_metadataDispatchMutex);
+        s_metadataDispatchInFlight.remove(aid);
+    }
+    LOG(QString("[MyListCardManager] onAnimeRequestFailed: aid=%1 reply=%2 - cleared in-flight guard for retry")
+        .arg(aid).arg(replyId));
+}
+
 void MyListCardManager::onFetchDataRequested(int aid)
 {
     LOG(QString("[MyListCardManager] Fetch data requested for anime %1").arg(aid));

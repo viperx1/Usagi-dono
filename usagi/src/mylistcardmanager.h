@@ -208,6 +208,9 @@ public slots:
     // Slot to handle anime updates from API
     void onAnimeUpdated(int aid);
     
+    // Slot to handle terminal anime metadata request failures (allows retry)
+    void onAnimeRequestFailed(int aid, int replyId);
+    
     // Slot to handle poster download completion
     void onPosterDownloadFinished(QNetworkReply *reply);
     

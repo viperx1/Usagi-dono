@@ -4738,6 +4738,8 @@ void Window::loadMylistAsCards()
 	        cardManager, &MyListCardManager::onEpisodeUpdated, Qt::UniqueConnection);
 	connect(adbapi, &myAniDBApi::notifyAnimeUpdated,
 	        cardManager, &MyListCardManager::onAnimeUpdated, Qt::UniqueConnection);
+	connect(adbapi, &myAniDBApi::notifyAnimeRequestFailed,
+	        cardManager, &MyListCardManager::onAnimeRequestFailed, Qt::UniqueConnection);
 	
 	// Clear existing cards
 	cardManager->clearAllCards();

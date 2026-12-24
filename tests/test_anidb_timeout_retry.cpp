@@ -2,6 +2,7 @@
 #include <QString>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QSignalSpy>
 #include <QTemporaryFile>
 #include "../usagi/src/anidbapi.h"
 
@@ -26,7 +27,9 @@ private slots:
     void testRetryCountColumnExists();
     void testPacketRetriedOnTimeout();
     void testMaxRetriesReached();
-
+    void testAuthFailureRequeuesAnimeRequest();
+    void testAnimeFailureClearsRequestGuard();
+    
 private:
     AniDBApi* api;
     
@@ -123,6 +126,73 @@ void TestAniDBTimeoutRetry::testMaxRetriesReached()
     QVERIFY(query.next());
     QCOMPARE(query.value(1).toInt(), 1); // got_reply should be 1
     QCOMPARE(query.value(2).toString(), QString("TIMEOUT")); // reply should be TIMEOUT
+}
+
+void TestAniDBTimeoutRetry::testAuthFailureRequeuesAnimeRequest()
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery query(db);
+    const int aid = 880001;
+
+    // Dispatch a real ANIME request so both the API and packet table state exist.
+    const QString tag = api->Anime(aid, true);
+    QVERIFY(!tag.isEmpty());
+    QVERIFY(tag != "0");
+    QVERIFY(!tag.startsWith("DUPLICATE_ANIME_AID_"));
+
+    // A second dispatch is blocked while the first request is in flight.
+    QVERIFY(api->Anime(aid, true).startsWith("DUPLICATE_ANIME_AID_"));
+
+    QSignalSpy failureSpy(api, &AniDBApi::notifyAnimeRequestFailed);
+    api->ParseMessage(QString("%1 501 LOGIN FIRST").arg(tag), "", "");
+
+    // Packet is requeued (not marked failed) and the retry counter advances.
+    query.prepare("SELECT processed, got_reply, retry_count FROM packets WHERE tag = ?");
+    query.addBindValue(tag);
+    QVERIFY(query.exec());
+    QVERIFY(query.next());
+    QCOMPARE(query.value(0).toInt(), 0);
+    QCOMPARE(query.value(1).toInt(), 0);
+    QCOMPARE(query.value(2).toInt(), 1);
+    QCOMPARE(failureSpy.count(), 0);
+
+    // Guard remains during the automatic auth retry.
+    QVERIFY(api->Anime(aid, true).startsWith("DUPLICATE_ANIME_AID_"));
+}
+
+void TestAniDBTimeoutRetry::testAnimeFailureClearsRequestGuard()
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery query(db);
+    const int aid = 880002;
+
+    const QString tag = api->Anime(aid, true);
+    QVERIFY(!tag.isEmpty());
+    QVERIFY(tag != "0");
+    QVERIFY(!tag.startsWith("DUPLICATE_ANIME_AID_"));
+    QVERIFY(api->Anime(aid, true).startsWith("DUPLICATE_ANIME_AID_"));
+
+    QSignalSpy failureSpy(api, &AniDBApi::notifyAnimeRequestFailed);
+    api->ParseMessage(QString("%1 505 ILLEGAL INPUT OR ACCESS DENIED").arg(tag), "", "");
+
+    QCOMPARE(failureSpy.count(), 1);
+    const QList<QVariant> failureArgs = failureSpy.takeFirst();
+    QCOMPARE(failureArgs.at(0).toInt(), aid);
+    QCOMPARE(failureArgs.at(1).toInt(), 505);
+
+    query.prepare("SELECT processed, got_reply, reply FROM packets WHERE tag = ?");
+    query.addBindValue(tag);
+    QVERIFY(query.exec());
+    QVERIFY(query.next());
+    QCOMPARE(query.value(0).toInt(), 1);
+    QCOMPARE(query.value(1).toInt(), 1);
+    QCOMPARE(query.value(2).toString(), QString("505"));
+
+    // A terminal failure must clear the guard so the user can retry.
+    const QString retryTag = api->Anime(aid, true);
+    QVERIFY(!retryTag.isEmpty());
+    QVERIFY(retryTag != "0");
+    QVERIFY(!retryTag.startsWith("DUPLICATE_ANIME_AID_"));
 }
 
 QTEST_MAIN(TestAniDBTimeoutRetry)
