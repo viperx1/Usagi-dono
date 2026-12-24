@@ -34,6 +34,7 @@ private slots:
     void testMixedChainAndStandalone();
     void testMultipleStandaloneAnime();
     void testStandaloneChainSurvivesSorting();
+    void testFilteredChainUsesDisplayedIndexForConnections();
     
 private:
     MyListCardManager *manager;
@@ -401,6 +402,53 @@ void TestChainFilteringStandalone::testStandaloneChainSurvivesSorting()
     QList<int> afterTypeSort = manager->getAnimeIdList();
     QCOMPARE(afterTypeSort.size(), 3);
     QVERIFY(afterTypeSort.contains(13624));
+}
+
+void TestChainFilteringStandalone::testFilteredChainUsesDisplayedIndexForConnections()
+{
+    // Regression test for relation arrows disappearing after filtering/search.
+    // m_aidToChainIndex indexes into m_displayedChains (filtered), while the
+    // master m_chainList may have a different chain ordering. Lookups used to
+    // use the displayed index against m_chainList, assigning relations from an
+    // unrelated chain and breaking arrow drawing.
+    insertTestAnime(100, "Series A S1", 0, 101);
+    insertTestAnime(101, "Series A S2", 100, 102);
+    insertTestAnime(102, "Series A S3", 101, 0);
+    insertTestAnime(200, "Series B S1", 0, 201);
+    insertTestAnime(201, "Series B S2", 200, 0);
+
+    QList<int> allAnime = {100, 101, 102, 200, 201};
+    manager->preloadCardCreationData(allAnime);
+    manager->buildChainsFromCache();
+
+    // Establish the full displayed set, then filter down to the non-first
+    // master chain so displayed index 0 differs from master chain index.
+    manager->setAnimeIdList(allAnime, true);
+    QVERIFY(manager->getChains().size() >= 2);
+
+    QList<int> masterChains = manager->getChains().at(1).getAnimeIds();
+    QVERIFY(masterChains.size() >= 2);
+    int firstAid = masterChains.first();
+    QList<int> filteredAids;
+    for (int aid : masterChains) {
+        filteredAids.append(aid);
+    }
+
+    manager->setAnimeIdList(filteredAids, true);
+
+    // getChainForAnime must return the displayed chain, not master chain 0.
+    AnimeChain displayedChain = manager->getChainForAnime(firstAid);
+    QCOMPARE(displayedChain.getAnimeIds(), filteredAids);
+    QCOMPARE(manager->getChainIndexForAnime(firstAid), 0);
+
+    // Newly created cards must receive adjacent displayed-chain relations.
+    AnimeCard* firstCard = manager->createCard(filteredAids[0]);
+    AnimeCard* secondCard = manager->createCard(filteredAids[1]);
+    QVERIFY(firstCard != nullptr);
+    QVERIFY(secondCard != nullptr);
+    QCOMPARE(firstCard->getPrequelAid(), 0);
+    QCOMPARE(firstCard->getSequelAid(), filteredAids[1]);
+    QCOMPARE(secondCard->getPrequelAid(), filteredAids[0]);
 }
 
 QTEST_MAIN(TestChainFilteringStandalone)

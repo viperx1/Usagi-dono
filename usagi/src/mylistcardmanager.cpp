@@ -866,11 +866,11 @@ void MyListCardManager::updateSeriesChainConnections(bool chainModeEnabled)
         }
     }
     
-    if (!chainModeEnabled || m_chainList.isEmpty()) {
+    if (!chainModeEnabled || m_displayedChains.isEmpty()) {
         return;
     }
     
-    for (const AnimeChain& chain : std::as_const(m_chainList)) {
+    for (const AnimeChain& chain : std::as_const(m_displayedChains)) {
         const QList<int> chainAnimeIds = chain.getAnimeIds();
         
         for (int i = 0; i < chainAnimeIds.size(); ++i) {
@@ -892,7 +892,11 @@ AnimeChain MyListCardManager::getChainForAnime(int aid) const
 {
     QMutexLocker locker(&m_mutex);
     int chainIndex = m_aidToChainIndex.value(aid, -1);
-    if (chainIndex >= 0 && chainIndex < m_chainList.size()) {
+    if (!m_displayedChains.isEmpty()) {
+        if (chainIndex >= 0 && chainIndex < m_displayedChains.size()) {
+            return m_displayedChains[chainIndex];
+        }
+    } else if (chainIndex >= 0 && chainIndex < m_chainList.size()) {
         return m_chainList[chainIndex];
     }
     return AnimeChain();  // Empty chain
@@ -1711,8 +1715,10 @@ AnimeCard* MyListCardManager::createCard(int aid)
     QMutexLocker locker(&m_mutex);
     if (m_chainModeEnabled && !m_chainList.isEmpty()) {
         int chainIndex = m_aidToChainIndex.value(aid, -1);
-        if (chainIndex >= 0 && chainIndex < m_chainList.size()) {
-            const QList<int> chainAnimeIds = m_chainList[chainIndex].getAnimeIds();
+        const QList<AnimeChain>& chains = !m_displayedChains.isEmpty()
+            ? m_displayedChains : m_chainList;
+        if (chainIndex >= 0 && chainIndex < chains.size()) {
+            const QList<int> chainAnimeIds = chains[chainIndex].getAnimeIds();
             int aidIndex = chainAnimeIds.indexOf(aid);
             if (aidIndex >= 0) {
                 int prequelAid = (aidIndex > 0) ? chainAnimeIds[aidIndex - 1] : 0;

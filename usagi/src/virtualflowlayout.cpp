@@ -595,6 +595,7 @@ void VirtualFlowLayout::updateVisibleItems()
     
     // Update arrow overlay only when visible items change
     if (m_arrowOverlay) {
+        m_arrowOverlay->raise();
         m_arrowOverlay->update();
     }
 }
@@ -681,6 +682,12 @@ QWidget* VirtualFlowLayout::createOrReuseWidget(int index)
         
         widget->setGeometry(x, y, m_itemSize.width(), m_itemSize.height());
         widget->show();
+        if (m_arrowOverlay) {
+            // Cards are created after the overlay, so showing them would otherwise
+            // stack them above it and hide all arrows.
+            m_arrowOverlay->raise();
+            m_arrowOverlay->update();
+        }
         
         m_visibleWidgets[index] = widget;
         
