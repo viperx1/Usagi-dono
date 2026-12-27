@@ -1846,12 +1846,26 @@ void Window::ButtonLoginClick()
 
 // Note: getNotifyFileHashed method has been moved to HasherCoordinator class
 
+void Window::finishTrayExit()
+{
+    if (safeclose) {
+        safeclose->stop();
+    }
+    if (trayIconManager) {
+        if (QSystemTrayIcon *trayIcon = trayIconManager->getTrayIcon()) {
+            trayIcon->hide();
+        }
+    }
+    this->hide();
+    LOG("Exiting from tray - quitting application");
+    QCoreApplication::exit(0);
+}
+
 void Window::safeClose()
 {
     // If exiting from tray, quit the application directly after logout timeout
     if (exitingFromTray && (!adbapi->LoggedIn() || waitforlogout.elapsed() > LOGOUT_TIMEOUT_MS)) {
-        LOG("Exiting from tray - quitting application");
-        QApplication::quit();
+        finishTrayExit();
         return;
     }
     
@@ -3026,7 +3040,10 @@ void Window::closeEvent(QCloseEvent *event)
     // First check if we should close to tray
     if (trayIconManager->isCloseToTrayEnabled() && trayIconManager->isSystemTrayAvailable() && 
         trayIconManager->isTrayIconVisible()) {
-        this->hide();
+        // Hide after the close event unwinds. Calling hide() synchronously inside
+        // closeEvent leaves QWidget::isVisible() true even though isHidden() is
+        // true, which later makes QApplication::closeAllWindows() spin forever.
+        QTimer::singleShot(0, this, [this]() { this->hide(); });
         event->ignore();
         LOG("Window close intercepted, hidden to tray");
         
@@ -5599,7 +5616,7 @@ void Window::onTrayExitRequested()
     } else {
         // Not logged in, quit application directly
         LOG("Tray exit requested while not logged in, quitting application");
-        QApplication::quit();
+        finishTrayExit();
     }
 }
 

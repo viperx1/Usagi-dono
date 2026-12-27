@@ -274,6 +274,7 @@ private:
 	bool eventFilter(QObject *, QEvent *);
 	void closeEvent(QCloseEvent *);
 	void changeEvent(QEvent *event);
+    void finishTrayExit();
     QTimer *safeclose;
     QTimer *startupTimer;
     QTimer *m_logFlushTimer;
