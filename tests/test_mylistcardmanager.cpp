@@ -574,12 +574,19 @@ void TestMyListCardManager::testStandaloneCardTracksHideAndUpdates()
     // Metadata refreshes applied through the normal tracked-card update path
     // must also refresh the standalone deletion-tab card.
     QSqlQuery q(db);
-    QVERIFY(q.exec("UPDATE anime SET nameromaji = 'Updated Title' WHERE aid = 2"));
+    QVERIFY(q.exec("UPDATE anime SET nameromaji = 'Updated Title', "
+                   "startdate = '2024-04-01', enddate = '2024-06-30' WHERE aid = 2"));
     manager->onAnimeUpdated(2);
     QTest::qWait(100);
     QCoreApplication::processEvents();
     QCOMPARE(standalone->getAnimeTitle(), QString("Updated Title"));
     QCOMPARE(recreated->getAnimeTitle(), QString("Updated Title"));
+
+    // The shared sort/filter cache must also receive the refreshed metadata so
+    // later sorts use the new title and date.
+    const MyListCardManager::CachedAnimeData cached = manager->getCachedAnimeData(2);
+    QCOMPARE(cached.animeName(), QString("Updated Title"));
+    QCOMPARE(cached.startDate(), QString("2024-04-01"));
 }
 
 void TestMyListCardManager::testCardCaching()

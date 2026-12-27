@@ -819,6 +819,11 @@ void MyListCardManager::sortChains(AnimeChain::SortCriteria criteria, bool ascen
                               break;
                       }
                   }
+                  if (result == 0) {
+                      // Deterministic tie-breaker so metadata refreshes and
+                      // repeated sorts cannot shuffle equal-key chains.
+                      return a.repAid < b.repAid;
+                  }
                   return ascending ? (result < 0) : (result > 0);
               });
 
@@ -1931,7 +1936,7 @@ void MyListCardManager::updateCardFromDatabase(int aid)
         return;
     }
 
-    QString animeName = q.value(0).toString();
+    QString animeNameRomaji = q.value(0).toString();
     QString animeNameEnglish = q.value(1).toString();
     QString animeTitle = q.value(2).toString();
     int eps = q.value(3).toInt();
@@ -1947,7 +1952,7 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     QString tagWeightList = q.value(13).toString();
 
     // Update anime name using helper
-    animeName = determineAnimeName(animeName, animeNameEnglish, animeTitle, aid);
+    QString animeName = determineAnimeName(animeNameRomaji, animeNameEnglish, animeTitle, aid);
     QList<AnimeCard::TagInfo> tags =
         getTagsOrCategoryFallback(tagNameList, tagIdList, tagWeightList, category);
     QPixmap poster;
@@ -1956,13 +1961,49 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     AnimeStats stats = calculateStatistics(aid);
     const int totalNormalEpisodes = (eps > 0) ? eps : stats.normalEpisodes();
 
-    // Keep the lazy poster cache in sync with the fresh database value
+    // Keep the card creation cache in sync with the fresh database metadata.
+    // Any later sort/filter must use the fetched title, dates, stats and tags.
     {
         QMutexLocker locker(&m_mutex);
         auto it = m_cardCreationDataCache.find(aid);
         if (it != m_cardCreationDataCache.end()) {
+            it->nameRomaji = animeNameRomaji;
+            it->nameEnglish = animeNameEnglish;
+            it->animeTitle = animeTitle;
+            it->typeName = typeName;
+            it->startDate = startDate;
+            it->endDate = endDate;
+            it->picname = picname;
+            it->category = category;
+            it->rating = rating;
+            it->tagNameList = tagNameList;
+            it->tagIdList = tagIdList;
+            it->tagWeightList = tagWeightList;
+            it->eptotal = eps;
+            it->stats = stats;
+            it->episodes = episodes;
             it->posterData = posterData;
             it->posterLoaded = true;
+            it->hasData = true;
+
+            qint64 maxLastPlayed = 0;
+            qint64 maxAirDate = 0;
+            for (const EpisodeCacheEntry& episode : episodes) {
+                if (episode.lastPlayed > maxLastPlayed) {
+                    maxLastPlayed = episode.lastPlayed;
+                }
+                if (episode.airDate > maxAirDate) {
+                    maxAirDate = episode.airDate;
+                }
+            }
+            if (maxAirDate == 0 && !startDate.isEmpty()) {
+                QDateTime startDateTime = QDateTime::fromString(startDate, Qt::ISODate);
+                if (startDateTime.isValid()) {
+                    maxAirDate = startDateTime.toSecsSinceEpoch();
+                }
+            }
+            it->lastPlayed = maxLastPlayed;
+            it->recentEpisodeAirDate = maxAirDate;
         }
     }
 

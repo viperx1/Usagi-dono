@@ -3622,8 +3622,8 @@ void Window::getNotifyAnimeUpdated(int aid)
 		// Backward compatibility: update animeCards list
 		animeCards = cardManager->getAllCards();
 		
-		// Sort the cards
-		sortMylistCards(filterSidebar->getSortIndex());
+		// Metadata updates refresh the card in place. Re-sorting here made the
+		// list jump around (and shuffled tied entries) whenever a fetch completed.
 		
 		// If series chain display is enabled, check for more missing relation data in this anime's chain
 		// This continues building the chain as relation data arrives, but only for the updated anime
