@@ -696,6 +696,12 @@ Window::Window()
     connect(cardManager, &MyListCardManager::cardUpdated, this, [](int) {
         // Card was updated in place - no need to resort the entire list
     });
+
+    connect(cardManager, &MyListCardManager::seriesChainConnectionsChanged, this, [this]() {
+        if (mylistVirtualLayout) {
+            mylistVirtualLayout->refreshArrows();
+        }
+    });
     
     // Connect episode data request signal to fetch missing episode data
     connect(cardManager, &MyListCardManager::episodeDataRequested, this, [this](int eid) {

@@ -294,6 +294,14 @@ void VirtualFlowLayout::refresh()
     restoreScrollPosition(savedScrollY);
 }
 
+void VirtualFlowLayout::refreshArrows()
+{
+    if (m_arrowOverlay) {
+        m_arrowOverlay->raise();
+        m_arrowOverlay->update();
+    }
+}
+
 void VirtualFlowLayout::clear()
 {
     // Just hide all visible widgets - don't delete them

@@ -182,6 +182,9 @@ signals:
     
     // Emitted when a card needs to be sorted
     void cardNeedsSorting(int aid);
+
+    // Emitted when relation metadata changes update the displayed chains/arrows
+    void seriesChainConnectionsChanged();
     
     // Emitted when a file should be marked watched on AniDB API
     void fileNeedsApiUpdate(int lid, int size, QString ed2khash, int viewed);
@@ -368,6 +371,10 @@ private:
     
     // Update card data from database
     void updateCardFromDatabase(int aid);
+
+    // Rebuild the chain component affected by an anime's relation metadata change.
+    // Preserves the current displayed card order; only card connection info changes.
+    void refreshChainsForAnime(int aid);
     
     // Load episode data for a card
     void loadEpisodesForCard(AnimeCard *card, int aid);

@@ -50,6 +50,7 @@ private slots:
     void testContextMenuPopupDoesNotBlockCardDeletion();
     void testVirtualFlowRefreshVisibleRange();
     void testStandaloneCardTracksHideAndUpdates();
+    void testRelationMetadataRefreshUpdatesChainConnections();
     void testCardCaching();
     void testIndividualUpdate();
     void testBatchUpdates();
@@ -587,6 +588,55 @@ void TestMyListCardManager::testStandaloneCardTracksHideAndUpdates()
     const MyListCardManager::CachedAnimeData cached = manager->getCachedAnimeData(2);
     QCOMPARE(cached.animeName(), QString("Updated Title"));
     QCOMPARE(cached.startDate(), QString("2024-04-01"));
+}
+
+void TestMyListCardManager::testRelationMetadataRefreshUpdatesChainConnections()
+{
+    insertTestAnime(18424, "Monogatari Series: Off & Monster Season");
+    insertTestAnime(19436, "Wazamonogatari");
+    insertTestMylistEntry(2001, 18424, 2001);
+    insertTestMylistEntry(2002, 19436, 2002);
+
+    QList<int> aids{19436, 18424};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+    manager->setAnimeIdList(aids, true);
+
+    QCOMPARE(manager->getChainForAnime(19436).getAnimeIds(), QList<int>({19436}));
+    QCOMPARE(manager->getChainForAnime(18424).getAnimeIds(), QList<int>({18424}));
+
+    QSignalSpy chainSpy(manager, &MyListCardManager::seriesChainConnectionsChanged);
+    AnimeCard *wazaCard = manager->createCard(19436);
+    QVERIFY(wazaCard != nullptr);
+    QCOMPARE(wazaCard->getPrequelAid(), 0);
+    QCOMPARE(wazaCard->getSequelAid(), 0);
+
+    QSqlQuery q(db);
+    // Related anime metadata can arrive before its card is created.
+    QVERIFY(q.exec("UPDATE anime SET relaidlist = '19436', relaidtype = '1' WHERE aid = 18424"));
+    manager->onAnimeUpdated(18424);
+    QTest::qWait(150);
+    QCoreApplication::processEvents();
+
+    QVERIFY(chainSpy.count() >= 1);
+    QCOMPARE(manager->getChainForAnime(19436).getAnimeIds(), QList<int>({18424, 19436}));
+    QCOMPARE(wazaCard->getPrequelAid(), 18424);
+    // Fetching metadata must not change the displayed card order.
+    QCOMPARE(manager->getAnimeIdList(), aids);
+
+    QVERIFY(q.exec("UPDATE anime SET relaidlist = '18424', relaidtype = '2' WHERE aid = 19436"));
+    manager->onAnimeUpdated(19436);
+    QTest::qWait(150);
+    QCoreApplication::processEvents();
+
+    AnimeCard *offCard = manager->createCard(18424);
+    QVERIFY(offCard != nullptr);
+    QCOMPARE(offCard->getPrequelAid(), 0);
+    QCOMPARE(offCard->getSequelAid(), 19436);
+    QCOMPARE(wazaCard->getPrequelAid(), 18424);
+    QCOMPARE(wazaCard->getSequelAid(), 0);
+    QCOMPARE(manager->getAnimeIdList(), aids);
+    QVERIFY(chainSpy.count() >= 2);
 }
 
 void TestMyListCardManager::testCardCaching()

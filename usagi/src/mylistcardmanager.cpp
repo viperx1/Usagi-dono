@@ -1909,11 +1909,6 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     }
     targetCards.append(standaloneCardsFor(aid));
 
-    if (targetCards.isEmpty()) {
-        LOG(QString("[MyListCardManager] Card not found for update aid=%1").arg(aid));
-        return;
-    }
-
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isOpen()) {
         LOG("[MyListCardManager] Database not open");
@@ -1925,7 +1920,8 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     q.prepare(QString("SELECT a.nameromaji, a.nameenglish, "
                       "%1 AS anime_title, "
                       "a.eps, a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
-                      "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list "
+                      "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, "
+                      "a.relaidlist, a.relaidtype "
                       "FROM anime a "
                       "WHERE a.aid = ?").arg(kPreferredAnimeTitleSql));
     q.addBindValue(aid);
@@ -1950,6 +1946,8 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     QString tagNameList = q.value(11).toString();
     QString tagIdList = q.value(12).toString();
     QString tagWeightList = q.value(13).toString();
+    QString relAidList = q.value(14).toString();
+    QString relTypeList = q.value(15).toString();
 
     // Update anime name using helper
     QString animeName = determineAnimeName(animeNameRomaji, animeNameEnglish, animeTitle, aid);
@@ -1962,49 +1960,69 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     const int totalNormalEpisodes = (eps > 0) ? eps : stats.normalEpisodes();
 
     // Keep the card creation cache in sync with the fresh database metadata.
-    // Any later sort/filter must use the fetched title, dates, stats and tags.
+    // Any later sort/filter must use the fetched title, dates, stats, tags and
+    // relation data. This happens even when no card currently exists for the
+    // anime, because related anime metadata may arrive before their card is
+    // created (or displayed at all).
+    bool relationsChanged = false;
     {
         QMutexLocker locker(&m_mutex);
         auto it = m_cardCreationDataCache.find(aid);
-        if (it != m_cardCreationDataCache.end()) {
-            it->nameRomaji = animeNameRomaji;
-            it->nameEnglish = animeNameEnglish;
-            it->animeTitle = animeTitle;
-            it->typeName = typeName;
-            it->startDate = startDate;
-            it->endDate = endDate;
-            it->picname = picname;
-            it->category = category;
-            it->rating = rating;
-            it->tagNameList = tagNameList;
-            it->tagIdList = tagIdList;
-            it->tagWeightList = tagWeightList;
-            it->eptotal = eps;
-            it->stats = stats;
-            it->episodes = episodes;
-            it->posterData = posterData;
-            it->posterLoaded = true;
-            it->hasData = true;
-
-            qint64 maxLastPlayed = 0;
-            qint64 maxAirDate = 0;
-            for (const EpisodeCacheEntry& episode : episodes) {
-                if (episode.lastPlayed > maxLastPlayed) {
-                    maxLastPlayed = episode.lastPlayed;
-                }
-                if (episode.airDate > maxAirDate) {
-                    maxAirDate = episode.airDate;
-                }
-            }
-            if (maxAirDate == 0 && !startDate.isEmpty()) {
-                QDateTime startDateTime = QDateTime::fromString(startDate, Qt::ISODate);
-                if (startDateTime.isValid()) {
-                    maxAirDate = startDateTime.toSecsSinceEpoch();
-                }
-            }
-            it->lastPlayed = maxLastPlayed;
-            it->recentEpisodeAirDate = maxAirDate;
+        const bool isNewEntry = (it == m_cardCreationDataCache.end());
+        if (isNewEntry) {
+            it = m_cardCreationDataCache.insert(aid, CardCreationData());
         }
+        const QString oldRelAidList = isNewEntry ? QString() : it->getRelationAidList();
+        const QString oldRelTypeList = isNewEntry ? QString() : it->getRelationTypeList();
+        relationsChanged = (oldRelAidList != relAidList) || (oldRelTypeList != relTypeList);
+
+        it->nameRomaji = animeNameRomaji;
+        it->nameEnglish = animeNameEnglish;
+        it->animeTitle = animeTitle;
+        it->typeName = typeName;
+        it->startDate = startDate;
+        it->endDate = endDate;
+        it->picname = picname;
+        it->category = category;
+        it->rating = rating;
+        it->tagNameList = tagNameList;
+        it->tagIdList = tagIdList;
+        it->tagWeightList = tagWeightList;
+        it->eptotal = eps;
+        it->stats = stats;
+        it->episodes = episodes;
+        it->posterData = posterData;
+        it->posterLoaded = true;
+        it->hasData = true;
+        it->setRelations(relAidList, relTypeList);
+
+        qint64 maxLastPlayed = 0;
+        qint64 maxAirDate = 0;
+        for (const EpisodeCacheEntry& episode : episodes) {
+            if (episode.lastPlayed > maxLastPlayed) {
+                maxLastPlayed = episode.lastPlayed;
+            }
+            if (episode.airDate > maxAirDate) {
+                maxAirDate = episode.airDate;
+            }
+        }
+        if (maxAirDate == 0 && !startDate.isEmpty()) {
+            QDateTime startDateTime = QDateTime::fromString(startDate, Qt::ISODate);
+            if (startDateTime.isValid()) {
+                maxAirDate = startDateTime.toSecsSinceEpoch();
+            }
+        }
+        it->lastPlayed = maxLastPlayed;
+        it->recentEpisodeAirDate = maxAirDate;
+    }
+
+    if (relationsChanged) {
+        refreshChainsForAnime(aid);
+    }
+
+    if (targetCards.isEmpty()) {
+        LOG(QString("[MyListCardManager] Card not found for update aid=%1 (cache/relations updated)").arg(aid));
+        return;
     }
 
     bool shouldDownloadPoster = false;
@@ -2050,6 +2068,161 @@ void MyListCardManager::updateCardFromDatabase(int aid)
 
     emit cardUpdated(aid);
     emit cardNeedsSorting(aid);
+}
+
+void MyListCardManager::refreshChainsForAnime(int aid)
+{
+    // Relation metadata for `aid` changed. Recompute only the affected chain
+    // component(s) and refresh card connection info in place. The displayed
+    // card order must remain untouched when metadata is fetched.
+    QList<int> candidateAids;
+    QSet<int> affectedOldAnimeIds;
+    bool chainsReady = false;
+    bool chainModeEnabled = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        chainsReady = m_chainsBuilt && !m_chainList.isEmpty();
+        chainModeEnabled = m_chainModeEnabled;
+        if (!chainsReady) {
+            return;
+        }
+
+        QHash<int, int> masterIndexByAid;
+        for (int i = 0; i < m_chainList.size(); ++i) {
+            const QList<int> chainAids = m_chainList.at(i).getAnimeIds();
+            for (int chainAid : chainAids) {
+                masterIndexByAid.insert(chainAid, i);
+            }
+        }
+
+        auto addAffectedChainForAid = [&](int targetAid) {
+            auto idxIt = masterIndexByAid.constFind(targetAid);
+            if (idxIt == masterIndexByAid.constEnd()) {
+                candidateAids.append(targetAid);
+                return;
+            }
+            const int chainIdx = idxIt.value();
+            const QList<int> chainAids = m_chainList.at(chainIdx).getAnimeIds();
+            for (int chainAid : chainAids) {
+                if (!affectedOldAnimeIds.contains(chainAid)) {
+                    affectedOldAnimeIds.insert(chainAid);
+                    candidateAids.append(chainAid);
+                }
+            }
+        };
+
+        addAffectedChainForAid(aid);
+
+        auto cacheIt = m_cardCreationDataCache.constFind(aid);
+        if (cacheIt != m_cardCreationDataCache.constEnd()) {
+            const int prequelAid = cacheIt->getPrequel();
+            const int sequelAid = cacheIt->getSequel();
+            if (prequelAid > 0) {
+                addAffectedChainForAid(prequelAid);
+            }
+            if (sequelAid > 0) {
+                addAffectedChainForAid(sequelAid);
+            }
+        }
+    }
+
+    if (candidateAids.isEmpty()) {
+        return;
+    }
+
+    // Load any related anime rows already present in the database but missing
+    // from the card creation cache, then rebuild the affected component(s).
+    preloadRelationDataForChainExpansion(candidateAids);
+    const QList<AnimeChain> newChains = buildChainsFromAnimeIds(candidateAids);
+
+    int masterChainCount = 0;
+    int displayedChainCount = 0;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (!m_chainsBuilt || m_chainList.isEmpty()) {
+            return;
+        }
+
+        QList<AnimeChain> keptChains;
+        keptChains.reserve(m_chainList.size() + newChains.size());
+        int insertPos = -1;
+        for (const AnimeChain& chain : std::as_const(m_chainList)) {
+            bool remove = false;
+            for (int chainAid : chain.getAnimeIds()) {
+                if (affectedOldAnimeIds.contains(chainAid)) {
+                    remove = true;
+                    break;
+                }
+            }
+            if (remove) {
+                if (insertPos < 0) {
+                    insertPos = keptChains.size();
+                }
+            } else {
+                keptChains.append(chain);
+            }
+        }
+        if (insertPos < 0) {
+            insertPos = keptChains.size();
+        }
+        for (int i = 0; i < newChains.size(); ++i) {
+            keptChains.insert(insertPos + i, newChains.at(i));
+        }
+        m_chainList = keptChains;
+
+        QHash<int, int> newMasterIndexByAid;
+        for (int i = 0; i < m_chainList.size(); ++i) {
+            for (int chainAid : m_chainList.at(i).getAnimeIds()) {
+                newMasterIndexByAid.insert(chainAid, i);
+            }
+        }
+
+        if (!m_displayedChains.isEmpty()) {
+            const QList<AnimeChain> oldDisplayedChains = m_displayedChains;
+            QList<AnimeChain> newDisplayedChains;
+            newDisplayedChains.reserve(oldDisplayedChains.size());
+            QSet<int> addedMasterIndices;
+            for (const AnimeChain& oldChain : oldDisplayedChains) {
+                bool foundInMaster = false;
+                for (int oldAid : oldChain.getAnimeIds()) {
+                    auto masterIt = newMasterIndexByAid.constFind(oldAid);
+                    if (masterIt == newMasterIndexByAid.constEnd()) {
+                        continue;
+                    }
+                    foundInMaster = true;
+                    const int masterIdx = masterIt.value();
+                    if (addedMasterIndices.contains(masterIdx)) {
+                        continue;
+                    }
+                    addedMasterIndices.insert(masterIdx);
+                    newDisplayedChains.append(m_chainList.at(masterIdx));
+                }
+                if (!foundInMaster) {
+                    newDisplayedChains.append(oldChain);
+                }
+            }
+            m_displayedChains = newDisplayedChains;
+        }
+
+        m_aidToChainIndex.clear();
+        const QList<AnimeChain>& activeChains =
+            (!m_displayedChains.isEmpty()) ? m_displayedChains : m_chainList;
+        for (int i = 0; i < activeChains.size(); ++i) {
+            for (int chainAid : activeChains.at(i).getAnimeIds()) {
+                m_aidToChainIndex[chainAid] = i;
+            }
+        }
+        chainModeEnabled = m_chainModeEnabled;
+        masterChainCount = m_chainList.size();
+        displayedChainCount = m_displayedChains.size();
+    }
+
+    if (chainModeEnabled) {
+        updateSeriesChainConnections(true);
+    }
+    emit seriesChainConnectionsChanged();
+    LOG(QString("[MyListCardManager] Refreshed chains for updated relation aid=%1 (master chains=%2, displayed=%3)")
+        .arg(aid).arg(masterChainCount).arg(displayedChainCount));
 }
 
 QList<MyListCardManager::EpisodeCacheEntry> MyListCardManager::queryAndCacheEpisodesForAnime(int aid)

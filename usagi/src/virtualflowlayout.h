@@ -65,6 +65,9 @@ public:
     
     // Force a relayout/refresh of visible items
     void refresh();
+
+    // Repaint relation arrows without recreating cards or changing order
+    void refreshArrows();
     
     // Clear all items
     void clear();
