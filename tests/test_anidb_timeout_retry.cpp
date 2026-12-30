@@ -29,6 +29,7 @@ private slots:
     void testMaxRetriesReached();
     void testAuthFailureRequeuesAnimeRequest();
     void testAnimeFailureClearsRequestGuard();
+    void testNoSuchAnimeFailureClearsRequestGuard();
     
 private:
     AniDBApi* api;
@@ -193,6 +194,34 @@ void TestAniDBTimeoutRetry::testAnimeFailureClearsRequestGuard()
     QVERIFY(!retryTag.isEmpty());
     QVERIFY(retryTag != "0");
     QVERIFY(!retryTag.startsWith("DUPLICATE_ANIME_AID_"));
+}
+
+void TestAniDBTimeoutRetry::testNoSuchAnimeFailureClearsRequestGuard()
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery query(db);
+    const int aid = 880003;
+
+    const QString tag = api->Anime(aid, true);
+    QVERIFY(!tag.isEmpty());
+    QVERIFY(tag != "0");
+    QVERIFY(!tag.startsWith("DUPLICATE_ANIME_AID_"));
+
+    QSignalSpy failureSpy(api, &AniDBApi::notifyAnimeRequestFailed);
+    api->ParseMessage(QString("%1 330 NO SUCH ANIME").arg(tag), "", "");
+
+    QCOMPARE(failureSpy.count(), 1);
+    const QList<QVariant> failureArgs = failureSpy.takeFirst();
+    QCOMPARE(failureArgs.at(0).toInt(), aid);
+    QCOMPARE(failureArgs.at(1).toInt(), 330);
+
+    query.prepare("SELECT processed, got_reply, reply FROM packets WHERE tag = ?");
+    query.addBindValue(tag);
+    QVERIFY(query.exec());
+    QVERIFY(query.next());
+    QCOMPARE(query.value(0).toInt(), 1);
+    QCOMPARE(query.value(1).toInt(), 1);
+    QCOMPARE(query.value(2).toString(), QString("330"));
 }
 
 QTEST_MAIN(TestAniDBTimeoutRetry)

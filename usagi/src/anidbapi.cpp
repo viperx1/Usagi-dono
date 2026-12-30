@@ -2027,6 +2027,9 @@ emit notifyMylistAdd(Tag, 311);
 				.arg(newAnimeCount).arg(updatedAnimeCount), __FILE__, __LINE__);
 		}
 	}
+	else if(ReplyID == "330"){ // 330 NO SUCH ANIME
+		Logger::log("[AniDB Response] 330 NO SUCH ANIME - Tag: " + Tag, __FILE__, __LINE__);
+	}
 	else if(ReplyID == "403"){ // 403 NOT LOGGED IN
 		loggedin = 0;
 		if(ReplyTo != "LOGOUT"){
