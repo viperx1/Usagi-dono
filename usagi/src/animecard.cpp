@@ -443,10 +443,14 @@ void AnimeCard::addEpisode(const EpisodeInfo& episode)
     // Format episode text
     QString episodeText;
     if (episode.episodeNumber().isValid()) {
+        const QString title = episode.isPlaceholder()
+            ? QStringLiteral("Missing episode")
+            : episode.episodeTitle();
         episodeText = QString("Ep %1: %2")
-            .arg(episode.episodeNumber().toDisplayString(), episode.episodeTitle());
+            .arg(episode.episodeNumber().toDisplayString(), title);
     } else {
-        episodeText = QString("Episode: %1").arg(episode.episodeTitle());
+        episodeText = QString("Episode: %1").arg(
+            episode.isPlaceholder() ? QStringLiteral("Missing episode") : episode.episodeTitle());
     }
     
     // Show file count
@@ -513,6 +517,10 @@ void AnimeCard::addEpisode(const EpisodeInfo& episode)
         episodeItem->setText(2, episodeText);
     }
     episodeItem->setData(2, Qt::UserRole + 1, episode.eid());
+    if (episode.isPlaceholder()) {
+        episodeItem->setToolTip(2, QStringLiteral("Episode missing from collection"));
+        episodeItem->setForeground(2, QBrush(Qt::gray));
+    }
     
     // Add file children
     const QList<FileInfo> episodeFiles = episode.files();

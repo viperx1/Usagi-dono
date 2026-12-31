@@ -46,6 +46,7 @@ private slots:
     void testStandaloneCardSignals();
     void testMissingRomajiTitleFallsBackToAvailableTitle();
     void testLockMarksSurviveTitleAndEpisodeRefresh();
+    void testMissingEpisodePlaceholders();
     void testStaleDeletedEpisodesHiddenAndCacheRefreshed();
     void testContextMenuPopupDoesNotBlockCardDeletion();
     void testVirtualFlowRefreshVisibleRange();
@@ -391,6 +392,45 @@ void TestMyListCardManager::testLockMarksSurviveTitleAndEpisodeRefresh()
     QVERIFY(!tree->topLevelItem(0)->text(2).startsWith(lockPrefix));
 }
 
+void TestMyListCardManager::testMissingEpisodePlaceholders()
+{
+    insertTestAnime(9100, "Placeholder Anime");
+    QSqlQuery q(db);
+    QVERIFY(q.exec("UPDATE anime SET eptotal = 5 WHERE aid = 9100"));
+    insertTestEpisode(9100, 9101, "Episode One", "1");
+    insertTestEpisode(9100, 9103, "Episode Three", "3");
+    insertTestEpisode(9100, 9104, "Special One", "S1");
+    insertTestMylistEntry(9111, 9100, 9101);
+    insertTestMylistEntry(9113, 9100, 9103);
+    insertTestMylistEntry(9114, 9100, 9104);
+
+    QList<int> aids{9100};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+    AnimeCard *card = manager->createStandaloneCard(9100, container);
+    QVERIFY(card != nullptr);
+    QTreeWidget *tree = card->findChild<QTreeWidget*>();
+    QVERIFY(tree != nullptr);
+
+    // Regular episodes 1..5 plus the special: missing 2, 4, 5 are placeholders.
+    QCOMPARE(tree->topLevelItemCount(), 6);
+    QVERIFY(tree->topLevelItem(0)->text(2).contains("Ep 1: Episode One"));
+    QCOMPARE(tree->topLevelItem(0)->childCount(), 1);
+    for (int index : {1, 3, 4}) {
+        QTreeWidgetItem *placeholder = tree->topLevelItem(index);
+        QVERIFY(placeholder != nullptr);
+        QVERIFY(placeholder->text(2).contains(
+            QString("Ep %1: Missing episode").arg(index + 1)));
+        QCOMPARE(placeholder->text(1), QString("✗"));
+        QCOMPARE(placeholder->childCount(), 0);
+        QCOMPARE(placeholder->data(2, Qt::UserRole).toInt(), 0);
+        QCOMPARE(placeholder->data(2, Qt::UserRole + 1).toInt(), 0);
+    }
+    QVERIFY(tree->topLevelItem(2)->text(2).contains("Ep 3: Episode Three"));
+    QCOMPARE(tree->topLevelItem(2)->childCount(), 1);
+    QVERIFY(tree->topLevelItem(5)->text(2).contains("Special 1: Special One"));
+}
+
 void TestMyListCardManager::testStaleDeletedEpisodesHiddenAndCacheRefreshed()
 {
     QTemporaryDir tempDir;
@@ -447,8 +487,15 @@ void TestMyListCardManager::testStaleDeletedEpisodesHiddenAndCacheRefreshed()
     QVERIFY(standalone != nullptr);
     QTreeWidget *tree = standalone->findChild<QTreeWidget*>();
     QVERIFY(tree != nullptr);
-    QCOMPARE(tree->topLevelItemCount(), 1);
-    QTreeWidgetItem *episodeItem = tree->topLevelItem(0);
+    // eptotal is 12 in the test fixture; episode 5 is the only owned episode.
+    QCOMPARE(tree->topLevelItemCount(), 12);
+    QTreeWidgetItem *episodeItem = nullptr;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        if (tree->topLevelItem(i)->text(2).contains("Ep 5:")) {
+            episodeItem = tree->topLevelItem(i);
+            break;
+        }
+    }
     QVERIFY(episodeItem != nullptr);
     QCOMPARE(episodeItem->childCount(), 2);
     QCOMPARE(episodeItem->text(1), QString::fromUtf8("\xE2\x96\xB6"));  // playable, not missing X

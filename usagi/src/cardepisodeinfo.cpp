@@ -43,4 +43,5 @@ void CardEpisodeInfo::reset()
     m_episodeTitle.clear();
     m_files.clear();
     m_episodeWatched = false;
+    m_isPlaceholder = false;
 }

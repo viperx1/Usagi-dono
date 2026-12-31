@@ -91,6 +91,16 @@ public:
     bool episodeWatched() const { return m_episodeWatched; }
     
     /**
+     * @brief Set whether this is a placeholder for an episode not in the collection
+     */
+    void setPlaceholder(bool placeholder) { m_isPlaceholder = placeholder; }
+    
+    /**
+     * @brief Check if this is a placeholder row for a missing episode
+     */
+    bool isPlaceholder() const { return m_isPlaceholder; }
+    
+    /**
      * @brief Clear all files from this episode
      */
     void clearFiles();
@@ -106,6 +116,7 @@ private:
     QString m_episodeTitle;             ///< Episode title
     QList<CardFileInfo> m_files;        ///< Files associated with this episode
     bool m_episodeWatched;              ///< Episode-level watch state (persists across file replacements)
+    bool m_isPlaceholder = false;       ///< Placeholder row for an episode missing from the collection
 };
 
 #endif // CARDEPISODEINFO_H

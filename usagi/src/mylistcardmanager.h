@@ -388,7 +388,8 @@ private:
     QList<EpisodeCacheEntry> queryAndCacheEpisodesForAnime(int aid);
     
     // Load episode data for a card from cache (no SQL queries)
-    void loadEpisodesForCardFromCache(AnimeCard *card, int aid, const QList<EpisodeCacheEntry>& episodes);
+    void loadEpisodesForCardFromCache(AnimeCard *card, int aid, const QList<EpisodeCacheEntry>& episodes,
+                                      int totalNormalEpisodes = 0);
 
     // Connect the manager-side handlers shared by tracked and standalone cards
     void connectCardSignals(AnimeCard *card);

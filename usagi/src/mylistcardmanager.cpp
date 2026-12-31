@@ -1923,16 +1923,18 @@ AnimeCard* MyListCardManager::createCard(int aid)
         m_animeNeedingMetadata.insert(aid);
     }
     
-    // Load episodes from cache (no SQL queries)
-    if (!data.episodes.isEmpty()) {
-        loadEpisodesForCardFromCache(card, aid, data.episodes);
-    }
-    
     // Set statistics from cache
     int totalNormalEpisodes = data.eptotal;
     if (totalNormalEpisodes <= 0) {
         totalNormalEpisodes = data.stats.normalEpisodes();
     }
+
+    // Load episodes from cache (no SQL queries), including placeholder rows
+    // for regular episodes missing from the collection.
+    if (!data.episodes.isEmpty() || totalNormalEpisodes > 0) {
+        loadEpisodesForCardFromCache(card, aid, data.episodes, totalNormalEpisodes);
+    }
+
     card->setStatistics(data.stats.normalEpisodes(), totalNormalEpisodes, 
                        data.stats.normalViewed(), data.stats.otherEpisodes(), data.stats.otherViewed());
     
@@ -2029,10 +2031,10 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
         }
     }
 
-    if (!data.episodes.isEmpty())
-        loadEpisodesForCardFromCache(card, aid, data.episodes);
-
     int totalNormal = data.eptotal > 0 ? data.eptotal : data.stats.normalEpisodes();
+    if (!data.episodes.isEmpty() || totalNormal > 0)
+        loadEpisodesForCardFromCache(card, aid, data.episodes, totalNormal);
+
     card->setStatistics(data.stats.normalEpisodes(), totalNormal,
                         data.stats.normalViewed(), data.stats.otherEpisodes(), data.stats.otherViewed());
 
@@ -2139,7 +2141,8 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     QSqlQuery q(db);
     q.prepare(QString("SELECT a.nameromaji, a.nameenglish, "
                       "%1 AS anime_title, "
-                      "a.eps, a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
+                      "COALESCE(NULLIF(a.eptotal, 0), a.eps, 0) AS eps, "
+                      "a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
                       "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, "
                       "a.relaidlist, a.relaidtype, a.metadata_error "
                       "FROM anime a "
@@ -2283,7 +2286,7 @@ void MyListCardManager::updateCardFromDatabase(int aid)
             card->setPoster(poster);
         }
         card->clearEpisodes();
-        loadEpisodesForCardFromCache(card, aid, episodes);
+        loadEpisodesForCardFromCache(card, aid, episodes, totalNormalEpisodes);
         card->setStatistics(stats.normalEpisodes(), totalNormalEpisodes,
                            stats.normalViewed(), stats.otherEpisodes(), stats.otherViewed());
         if (metadataError != 0) {
@@ -2555,7 +2558,9 @@ void MyListCardManager::loadEpisodesForCard(AnimeCard *card, int aid)
     loadEpisodesForCardFromCache(card, aid, episodes);
 }
 
-void MyListCardManager::loadEpisodesForCardFromCache(AnimeCard *card, int /*aid*/, const QList<EpisodeCacheEntry>& episodes)
+void MyListCardManager::loadEpisodesForCardFromCache(AnimeCard *card, int /*aid*/,
+                                                     const QList<EpisodeCacheEntry>& episodes,
+                                                     int totalNormalEpisodes)
 {
     // Load episodes from the provided cache data - NO SQL QUERIES
     // Group files by episode
@@ -2618,8 +2623,34 @@ void MyListCardManager::loadEpisodesForCardFromCache(AnimeCard *card, int /*aid*
         episodeMap[eid].files().append(fileInfo);
     }
     
-    // Add all episodes to card in sorted order
     QList<AnimeCard::EpisodeInfo> episodeList = episodeMap.values();
+
+    // Add placeholder rows for regular episodes missing from the collection.
+    // Use the known total when available, and also cover gaps up to the
+    // highest owned regular episode if the total metadata is unknown/stale.
+    QSet<int> presentRegularEpisodes;
+    int maxRegularEpisode = 0;
+    for (const AnimeCard::EpisodeInfo& info : std::as_const(episodeList)) {
+        const epno number = info.episodeNumber();
+        if (number.isValid() && number.type() == 1) {
+            presentRegularEpisodes.insert(number.number());
+            maxRegularEpisode = std::max(maxRegularEpisode, number.number());
+        }
+    }
+    const int targetRegularEpisodes = std::max(totalNormalEpisodes, maxRegularEpisode);
+    for (int n = 1; n <= targetRegularEpisodes; ++n) {
+        if (presentRegularEpisodes.contains(n)) {
+            continue;
+        }
+        AnimeCard::EpisodeInfo placeholder;
+        placeholder.setEid(0);
+        placeholder.setEpisodeNumber(epno(1, n));
+        placeholder.setEpisodeTitle(QStringLiteral("Missing episode"));
+        placeholder.setPlaceholder(true);
+        episodeList.append(placeholder);
+    }
+
+    // Add all episodes to card in sorted order
     std::sort(episodeList.begin(), episodeList.end(), 
               [](const AnimeCard::EpisodeInfo& a, const AnimeCard::EpisodeInfo& b) {
         if (a.episodeNumber().isValid() && b.episodeNumber().isValid()) {
