@@ -614,11 +614,9 @@ Window::Window()
         }
     });
     
-    // Connect hasher thread pool signals to HasherCoordinator
-    connect(hasherThreadPool, &HasherThreadPool::requestNextFile, hasherCoordinator, &HasherCoordinator::provideNextFileToHash);
-    connect(hasherThreadPool, &HasherThreadPool::notifyPartsDone, hasherCoordinator, &HasherCoordinator::onProgressUpdate);
-    connect(hasherThreadPool, &HasherThreadPool::notifyFileHashed, hasherCoordinator, &HasherCoordinator::onFileHashed);
-    connect(hasherThreadPool, &HasherThreadPool::finished, hasherCoordinator, &HasherCoordinator::onHashingFinished);
+    // HasherCoordinator connects the thread pool signals in its constructor.
+    // Do not connect them a second time here: duplicate requestNextFile calls
+    // would mark rows as pending concurrently and can terminate the pool early.
 
     // page mylist (card view only)
     mylistSortAscending = false;  // Default to descending (newest first for aired date)

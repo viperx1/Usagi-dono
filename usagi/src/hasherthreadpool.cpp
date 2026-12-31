@@ -211,6 +211,12 @@ bool HasherThreadPool::isRunning() const
     return false;
 }
 
+bool HasherThreadPool::hasWaitingWorker()
+{
+    QMutexLocker locker(&requestMutex);
+    return !requestQueue.isEmpty();
+}
+
 void HasherThreadPool::onThreadRequestNextFile()
 {
     // Track which worker is requesting the next file in a FIFO queue

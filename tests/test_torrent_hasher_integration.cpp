@@ -86,6 +86,7 @@ class TestTorrentHasherIntegration : public QObject
 private slots:
     void cleanup();
     void testCoordinatorHashesAndStoresTorrentMatchAsync();
+    void testMultipleFilesAllHashWithAsyncPlans();
 };
 
 void TestTorrentHasherIntegration::cleanup()
@@ -142,6 +143,57 @@ void TestTorrentHasherIntegration::testCoordinatorHashesAndStoresTorrentMatchAsy
     QCOMPARE(matches.first().matchStatus, 1);
     QCOMPARE(matches.first().torrentBlob, readFile(torrentPath));
     QVERIFY(coordinator->getHashesTable()->item(0, 0)->toolTip().contains("exact v1"));
+
+    delete coordinator;
+}
+
+void TestTorrentHasherIntegration::testMultipleFilesAllHashWithAsyncPlans()
+{
+    qputenv("USAGI_TEST_MODE", "1");
+
+    QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE");
+    db.setDatabaseName(":memory:");
+    QVERIFY(db.open());
+    AniDBApi api("test", 1);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray data1 = makeData(300000, 11);
+    const QByteArray data2 = makeData(220000, 12);
+    const QString path1 = dir.path() + "/one.mkv";
+    const QString path2 = dir.path() + "/two.mkv";
+    const QString torrent1 = dir.path() + "/one.torrent";
+    const QString torrent2 = dir.path() + "/two.torrent";
+    writeFile(path1, data1);
+    writeFile(path2, data2);
+    writeFile(torrent1, v1Torrent(data1, "one.mkv", 65536));
+    writeFile(torrent2, v1Torrent(data2, "two.mkv", 65536));
+    QSqlQuery insert(db);
+    QVERIFY(insert.exec("INSERT INTO local_files (path, filename, status) VALUES ('" +
+                        QString(path1).replace("'", "''") + "', 'one.mkv', 0)"));
+    QVERIFY(insert.exec("INSERT INTO local_files (path, filename, status) VALUES ('" +
+                        QString(path2).replace("'", "''") + "', 'two.mkv', 0)"));
+
+    api.setTorrentSearchPaths({dir.path()});
+    hasherThreadPool = new HasherThreadPool(2, this);
+    auto *coordinator = new HasherCoordinator(&api);
+    coordinator->hashesInsertRow(QFileInfo(path1), Qt::Unchecked);
+    coordinator->hashesInsertRow(QFileInfo(path2), Qt::Unchecked);
+    coordinator->startHashing();
+
+    QList<TorrentMatchInfo> matches1;
+    QList<TorrentMatchInfo> matches2;
+    for (int i = 0; i < 200 && (matches1.isEmpty() || matches2.isEmpty()); ++i) {
+        QTest::qWait(50);
+        matches1 = api.getLocalFileTorrentMatches(path1);
+        matches2 = api.getLocalFileTorrentMatches(path2);
+    }
+    QCOMPARE(matches1.size(), 1);
+    QCOMPARE(matches2.size(), 1);
+    QCOMPARE(matches1.first().torrentPath, torrent1);
+    QCOMPARE(matches2.first().torrentPath, torrent2);
+    QCOMPARE(matches1.first().matchStatus, 1);
+    QCOMPARE(matches2.first().matchStatus, 1);
 
     delete coordinator;
 }

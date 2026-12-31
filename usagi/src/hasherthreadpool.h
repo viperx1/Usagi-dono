@@ -79,6 +79,7 @@ public:
      * Returns true if any worker thread is currently running.
      */
     bool isRunning() const;
+    bool hasWaitingWorker();
     bool stopping() const { return isStopping; }
     
 signals:

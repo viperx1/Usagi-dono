@@ -707,7 +707,8 @@ void HasherCoordinator::onTorrentPlanReady(quint64 requestId, QString localPath,
         // The row was removed or the hashing run was stopped while the plan
         // was being resolved. Feed another waiting worker if possible.
         if (m_hasherThreadPool && m_hasherThreadPool->isRunning()
-            && !m_hasherThreadPool->stopping()) {
+            && !m_hasherThreadPool->stopping()
+            && m_hasherThreadPool->hasWaitingWorker()) {
             provideNextFileToHash();
         }
         return;
@@ -717,12 +718,10 @@ void HasherCoordinator::onTorrentPlanReady(quint64 requestId, QString localPath,
         return;
     }
 
+    // No worker is waiting for work anymore (or the pool stopped). Make the
+    // row available again without generating an extra plan request.
     if (QTableWidgetItem *progressItem = m_hashes->item(row, 1)) {
         progressItem->setText("0");
-    }
-    if (m_hasherThreadPool && m_hasherThreadPool->isRunning()
-        && !m_hasherThreadPool->stopping()) {
-        provideNextFileToHash();
     }
 }
 
