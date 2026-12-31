@@ -17,7 +17,9 @@ In scope:
 - Match a local file against single-file and multi-file torrents.
 - Store the full raw `.torrent` bytes plus mapping metadata for every matching
   torrent, attached to the matching `local_files` row.
-- Run matching asynchronously after hashing without blocking the UI.
+- Compute torrent hashes in the same sequential file read as ED2K hashing when
+  candidate torrents are known (interleaved hashing).
+- Run matching/evaluation asynchronously after hashing without blocking the UI.
 - Find torrents from nearby directories and user-configured torrent locations.
 - Add logging and tests.
 
@@ -47,7 +49,89 @@ Integration points:
 2. Already-hashed/preloaded files: deferred processing path around
    `hashesInsertRow()` / `provideNextFileToHash()`.
 
-Both paths must eventually enqueue a background torrent-matching job.
+Both paths must prepare a torrent hash plan before hashing when possible, so
+torrent hashes are computed during the same file read pass as ED2K.
+
+## Single-Pass Hashing Architecture (ED2K + Torrent Interleaving)
+
+The normal hashing path must read each file only once. ED2K and torrent hashes
+must be computed from the same streamed buffers.
+
+### Current behavior
+
+`ed2k::ed2khash()` opens the file and reads 100 KiB chunks, feeding MD4 state
+and emitting progress. `HasherThread` runs `ed2khash()` on the worker thread.
+
+### Target behavior
+
+Split file reading from hash consumers:
+
+- Add a single-pass `FileHashSession` (or extend `ed2k` with an observer) owned
+  by the hasher worker.
+- The session opens the file once and reads sequential chunks.
+- For every chunk, update:
+  1. Existing ED2K MD4 state (`ed2k::Update`).
+  2. Torrent hash accumulators for resolved candidates.
+- Existing ED2K progress signals and result fields remain compatible.
+
+### Candidate plan before reading
+
+Before the file read begins, resolve candidate torrents from the torrent index
+using file size/member-length prefiltering:
+
+- Produce a `TorrentHashPlan` describing which hashes are needed:
+  - v1 single-file piece hashes (per unique piece length)
+  - v1 multi-file fully contained piece ranges (per unique piece length and
+    member offset alignment)
+  - v2 16 KiB leaf/block hashes and required piece-layer hashes (per unique
+    piece length)
+- Pass the plan with the hashing job to the worker:
+  - Extend `HasherThreadPool::addFile()` / worker queue entries from a plain
+    path to `{filePath, torrentHashPlan}` or provide a thread-safe resolver
+    callable by `HasherThread` before `ed2khash()`.
+- If the torrent index is not ready yet, hashing still proceeds with ED2K only;
+  the fallback background matcher may read the file later. Once the index is
+  ready, normal hashing must use the single-pass path.
+
+### Shared work across candidates
+
+Multiple torrents often require overlapping work:
+
+- v2 16 KiB block hashes are fixed-size and can be computed once per file and
+  reused for every v2/hybrid candidate regardless of torrent piece length.
+- v1 piece hashes for the same `(piece length, member offset alignment)` can be
+  shared across candidates.
+- Derive v2 roots and multiple piece layers from the same leaf-hash stream.
+
+### Streaming memory bounds
+
+Do not retain whole files or all leaf hashes in memory for huge files:
+
+- Use streaming Merkle reduction stacks per required tree/layer
+  (O(log N) state per tree/layer).
+- Use streaming SHA-1 contexts per active v1 piece.
+- Handle 100 KiB ED2K reads not being aligned to 16 KiB v2 blocks or torrent
+  piece boundaries: keep small carry buffers per active hashing schedule.
+- Buffer sizes are bounded by the largest piece length plus 16 KiB, not by file
+  size.
+
+### Result and fallback
+
+The worker emits `TorrentHashResult` data:
+
+- Per-candidate computed v1 pieces or v2 root/piece layers.
+- Hash computation status (complete/stopped/error).
+
+The matcher compares these results with candidate metadata and stores all
+accepted matches without re-reading the file.
+
+Fallback second-pass verification is allowed only when:
+
+- no candidate plan existed before hashing (index not ready/new torrent added),
+- an explicit manual re-match is requested, or
+- hashing was interrupted/incomplete.
+
+Log whether a file used single-pass interleaved verification or fallback.
 
 ## Data Model
 
@@ -269,33 +353,40 @@ Avoid repeatedly parsing all `.torrent` files:
   megabytes), use a bounded/streaming parser that extracts only required fields
   instead of building giant in-memory tree structures.
 
-## Background Torrent Matcher Worker
+## Torrent Matching Worker (Result Evaluation + Fallback)
 
-Add a `TorrentMatcher` worker/queue owned by `HasherCoordinator` (or a dedicated
-QObject moved to a worker thread).
+Use a `TorrentMatcher` component responsible for candidate resolution,
+comparing `TorrentHashResult` data against torrent metadata, and the fallback
+second-pass path when no precomputed results exist.
 
-Inputs per job:
+Inputs per evaluation job:
 
 - `local_files.path`
 - `file_size`
 - `ed2k_hash`
+- `TorrentHashResult` from single-pass hashing when available
 - optional row index for UI updates
 
-Worker behavior:
+Behavior:
 
 1. Resolve candidate torrents from discovery/index.
 2. Prefilter by file/member length.
-3. Parse and verify candidates according to the matching policy.
-4. Collect **all** accepted matches:
+3. Normal path: use `TorrentHashResult` from the interleaved ED2K pass; do not
+   reopen the file.
+4. Fallback path only when precomputed results are unavailable: perform the
+   second-pass verification in a background worker.
+5. Evaluate candidates according to the matching policy.
+6. Collect **all** accepted matches:
    - `exact_v2` (including hybrid with valid v2 root)
    - `exact_v1`
    - `assumed_v1` (v1 boundary pieces unverifiable, all other pieces matched)
    - Do not pick only one; multiple matching torrents must all be retained.
    - Sort the result deterministically for logging/storage consistency, but do
      not discard matches.
-5. Call `AniDBApi::replaceLocalFileTorrentMatches(...)` on the main/database
+7. Call `AniDBApi::replaceLocalFileTorrentMatches(...)` on the main/database
    thread with every accepted match and its full raw `.torrent` bytes.
-6. Log all matches and emit a signal for optional UI update.
+8. Log all matches, single-pass/fallback mode, and emit a signal for optional
+   UI update.
 
 Safety:
 
@@ -309,19 +400,34 @@ Safety:
 
 ### Newly hashed files
 
-In `HasherCoordinator::onFileHashed()` after the ED2K hash is available:
+Before a file is dispatched to `HasherThreadPool`:
 
-- Keep existing ED2K UI and `HashingTask` behavior.
-- Enqueue a torrent-match job with the file path and size.
+- Resolve the `TorrentHashPlan` from the torrent index using the file size and
+  candidate member lengths.
+- Pass the plan with the file into the hashing worker.
+
+During `ed2k::ed2khash()` / `FileHashSession`:
+
+- Feed each read chunk to ED2K and all torrent hash accumulators.
+- Emit the ED2K result first so existing UI/DB behavior continues.
+- Emit `TorrentHashResult` when the single read finishes.
+
+After hashing:
+
+- `HasherCoordinator::onFileHashed()` keeps existing ED2K UI and `HashingTask`
+  behavior.
 - Existing `batchUpdateLocalFileHashesWithSizes(...)` remains responsible for
   creating/updating the `local_files` row.
-- Matching job updates that row when complete.
+- Enqueue/match using the `TorrentHashResult` with no extra file read in the
+  normal path.
 
 ### Already-hashed/preloaded files
 
 When a row has a preloaded hash and goes through deferred processing:
 
-- Also enqueue torrent matching once per file.
+- No file read happens for ED2K because the hash is already known.
+- Resolve a torrent hash plan and run matching once per file (single-pass file
+  read for torrent hashes only), or use the fallback matcher.
 - Avoid duplicate jobs for the same path during a single hashing run.
 
 ### Matching completion
@@ -377,8 +483,15 @@ Do not log full `.torrent` binary data.
 - Reuse candidate index across files; avoid rescanning directories for every
   file.
 - Prefilter by length before reading/hashing candidate content.
-- Compute SHA-1/SHA-256 piece/root hashes streaming; never load entire media
-  files into memory.
+- **Read each file in one sequential pass** for ED2K + all torrent hashes when a
+  candidate plan is available. Do not re-open/re-read the file for normal
+  matching.
+- Compute SHA-1/SHA-256 piece/root hashes streaming with bounded carry buffers;
+  never load entire media files into memory.
+- Share v2 16 KiB leaf/root work and identical v1 piece schedules across all
+  candidate torrents for the same file.
+- Use streaming Merkle reduction stacks so v2 state is O(log N) per required
+  layer rather than O(file size).
 - Avoid duplicate verification if multiple local files map to the same torrent:
   cache parsed metadata and, where safe, per-root/per-piece results.
 - Keep UI responsive with batched DB updates and deferred queue.
@@ -437,6 +550,14 @@ Do not log full `.torrent` binary data.
 - Verify `local_files` row receives all matching full `.torrent` blobs after
   hashing, including multiple matching torrents.
 - Verify an `assumed_v1` multi-file match is stored and reported as accepted.
+- Verify single-pass interleaving:
+  - hashing a file with known torrent candidates reads the file once
+  - interleaved v1/v2/hybrid hash results match the standalone verifier exactly
+  - 100 KiB ED2K chunks crossing 16 KiB block and piece boundaries produce
+    correct hashes
+  - multiple candidate torrents with different piece lengths are computed from
+    the same read pass
+- Verify fallback path is used only when no torrent plan was available.
 - Verify `hashingFinished` behavior with asynchronous matching.
 - Verify invalid/missing torrent leaves local file row unmatched without error.
 
@@ -460,15 +581,22 @@ These test the exact v2 per-file root and hybrid v1+BEP47 alignment cases.
    - Add unit tests.
 3. **Torrent discovery/index**
    - Add search path settings and candidate discovery.
-   - Add lightweight metadata cache.
-4. **Background matcher worker**
-   - Add worker queue, matching policy, DB persistence.
-5. **HasherCoordinator integration**
-   - Enqueue on new and preloaded hashes.
+   - Add lightweight metadata cache and `TorrentHashPlan` resolution.
+4. **Single-pass hash session**
+   - Feed ED2K + torrent hash accumulators from one file read.
+   - Add streaming v1 piece / v2 Merkle tree state and result types.
+   - Add boundary-crossing and multi-candidate tests.
+5. **Matcher worker + fallback**
+   - Evaluate `TorrentHashResult` against candidate metadata.
+   - Add fallback second-pass path when no plan/result exists.
+   - Matching policy and DB persistence.
+6. **HasherCoordinator integration**
+   - Pass torrent plans into hasher jobs.
+   - Enqueue matching on new and preloaded hashes.
    - Handle stop/clear/removal.
-6. **UI/logging/tests**
+7. **UI/logging/tests**
    - Row status/tooltip.
-   - End-to-end tests and validation on existing data.
+   - End-to-end single-pass and fallback tests and validation on existing data.
 
 ## Acceptance Criteria
 
@@ -485,5 +613,9 @@ These test the exact v2 per-file root and hybrid v1+BEP47 alignment cases.
 - A single member of a v1-only multi-file torrent is accepted as `assumed_v1`
   when all verifiable pieces match and only the first and/or last boundary piece
   is unverifiable because neighboring files are missing.
+- Normal hashing with known torrent candidates performs **one sequential read**
+  of the file, computing ED2K and all torrent hashes interleaved from the same
+  buffers.
+- A second file read occurs only in the documented fallback cases.
 - Matching does not block the UI thread or delay normal ED2K hashing more than
   necessary.
