@@ -699,6 +699,9 @@ Window::Window()
 
     connect(cardManager, &MyListCardManager::seriesChainConnectionsChanged, this, [this]() {
         if (mylistVirtualLayout) {
+            const QList<int> orderedAids = cardManager->getAnimeIdList();
+            mylistVirtualLayout->setItemCount(orderedAids.size());
+            mylistVirtualLayout->refresh();
             mylistVirtualLayout->refreshArrows();
         }
     });

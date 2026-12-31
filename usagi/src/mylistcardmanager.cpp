@@ -2137,6 +2137,7 @@ void MyListCardManager::refreshChainsForAnime(int aid)
 
     int masterChainCount = 0;
     int displayedChainCount = 0;
+    bool orderedListUpdated = false;
     {
         QMutexLocker locker(&m_mutex);
         if (!m_chainsBuilt || m_chainList.isEmpty()) {
@@ -2215,14 +2216,33 @@ void MyListCardManager::refreshChainsForAnime(int aid)
         chainModeEnabled = m_chainModeEnabled;
         masterChainCount = m_chainList.size();
         displayedChainCount = m_displayedChains.size();
+
+        if (chainModeEnabled && !m_displayedChains.isEmpty()) {
+            // Rebuild the displayed order from the updated chains so the
+            // affected card joins its chain in the UI instead of remaining
+            // at its old standalone position. Chain slot order and other
+            // chains are preserved.
+            QList<int> newOrderedAnimeIds;
+            for (const AnimeChain& chain : std::as_const(m_displayedChains)) {
+                const QList<int> chainAnimeIds = chain.getAnimeIds();
+                for (int chainAid : chainAnimeIds) {
+                    newOrderedAnimeIds.append(chainAid);
+                }
+            }
+            if (newOrderedAnimeIds != m_orderedAnimeIds) {
+                m_orderedAnimeIds = newOrderedAnimeIds;
+                orderedListUpdated = true;
+            }
+        }
     }
 
     if (chainModeEnabled) {
         updateSeriesChainConnections(true);
     }
     emit seriesChainConnectionsChanged();
-    LOG(QString("[MyListCardManager] Refreshed chains for updated relation aid=%1 (master chains=%2, displayed=%3)")
-        .arg(aid).arg(masterChainCount).arg(displayedChainCount));
+    LOG(QString("[MyListCardManager] Refreshed chains for updated relation aid=%1 (master chains=%2, displayed=%3, orderedListUpdated=%4)")
+        .arg(aid).arg(masterChainCount).arg(displayedChainCount)
+        .arg(orderedListUpdated ? "true" : "false"));
 }
 
 QList<MyListCardManager::EpisodeCacheEntry> MyListCardManager::queryAndCacheEpisodesForAnime(int aid)

@@ -621,8 +621,9 @@ void TestMyListCardManager::testRelationMetadataRefreshUpdatesChainConnections()
     QVERIFY(chainSpy.count() >= 1);
     QCOMPARE(manager->getChainForAnime(19436).getAnimeIds(), QList<int>({18424, 19436}));
     QCOMPARE(wazaCard->getPrequelAid(), 18424);
-    // Fetching metadata must not change the displayed card order.
-    QCOMPARE(manager->getAnimeIdList(), aids);
+    // Chain metadata now groups the cards in chain order so the connection
+    // is actually visible in the displayed list.
+    QCOMPARE(manager->getAnimeIdList(), QList<int>({18424, 19436}));
 
     QVERIFY(q.exec("UPDATE anime SET relaidlist = '18424', relaidtype = '2' WHERE aid = 19436"));
     manager->onAnimeUpdated(19436);
@@ -635,7 +636,7 @@ void TestMyListCardManager::testRelationMetadataRefreshUpdatesChainConnections()
     QCOMPARE(offCard->getSequelAid(), 19436);
     QCOMPARE(wazaCard->getPrequelAid(), 18424);
     QCOMPARE(wazaCard->getSequelAid(), 0);
-    QCOMPARE(manager->getAnimeIdList(), aids);
+    QCOMPARE(manager->getAnimeIdList(), QList<int>({18424, 19436}));
     QVERIFY(chainSpy.count() >= 2);
 }
 
