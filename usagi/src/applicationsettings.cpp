@@ -92,6 +92,9 @@ void ApplicationSettings::load()
         else if (name == "hasherFilterMasks") {
             m_hasher.filterMasks = value;
         }
+        else if (name == "torrentSearchPaths") {
+            m_hasher.torrentSearchPaths = value.split(';', Qt::SkipEmptyParts);
+        }
     }
 }
 
@@ -139,6 +142,7 @@ void ApplicationSettings::save()
     
     // Hasher
     saveSetting("hasherFilterMasks", m_hasher.filterMasks);
+    saveSetting("torrentSearchPaths", m_hasher.torrentSearchPaths.join(';'));
     
     Logger::log("[Settings] Application settings saved successfully", __FILE__, __LINE__);
 }
@@ -274,4 +278,10 @@ void ApplicationSettings::setHasherFilterMasks(const QString& masks)
 {
     m_hasher.filterMasks = masks;
     saveSetting("hasherFilterMasks", masks);
+}
+
+void ApplicationSettings::setTorrentSearchPaths(const QStringList& paths)
+{
+    m_hasher.torrentSearchPaths = paths;
+    saveSetting("torrentSearchPaths", paths.join(';'));
 }

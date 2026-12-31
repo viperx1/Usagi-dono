@@ -2,6 +2,7 @@
 #define APPLICATIONSETTINGS_H
 
 #include <QString>
+#include <QStringList>
 #include <QSqlDatabase>
 
 /**
@@ -78,6 +79,7 @@ public:
      */
     struct HasherSettings {
         QString filterMasks;  // Comma-separated file masks to ignore (e.g., "*.!qB,*.tmp")
+        QStringList torrentSearchPaths;
         
         HasherSettings() = default;
     };
@@ -211,6 +213,8 @@ public:
     
     QString getHasherFilterMasks() const { return m_hasher.filterMasks; }
     void setHasherFilterMasks(const QString& masks);
+    QStringList getTorrentSearchPaths() const { return m_hasher.torrentSearchPaths; }
+    void setTorrentSearchPaths(const QStringList& paths);
     
 private:
     // Helper method for saving individual settings to database

@@ -1,3 +1,6 @@
+#ifndef MD4_H
+#define MD4_H
+
 /* md4.h - header file for md4.cpp
  */
 
@@ -89,3 +92,5 @@ public:
 	void Update(MD4_CTX *, unsigned char *, unsigned int);
 	void Final(unsigned char [16], MD4_CTX *);
 };
+
+#endif // MD4_H

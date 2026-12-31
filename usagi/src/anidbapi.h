@@ -28,6 +28,7 @@
 #include "truncatedresponseinfo.h"
 #include "filehashinfo.h"
 #include "replywaiter.h"
+#include "torrentmatchinfo.h"
 
 // Forward declaration for myAniDBApi (defined in main.h)
 // and extern declaration for the global adbapi pointer
@@ -395,6 +396,11 @@ public:
 	void batchUpdateLocalFileHashes(const QList<QPair<QString, QString>>& pathHashPairs, int status);
 	void batchUpdateLocalFileHashesWithSizes(const QList<QPair<QString, QString>>& pathHashPairs,
 	                                         const QHash<QString, qint64>& fileSizes, int status);
+	void replaceLocalFileTorrentMatches(const QString &localPath,
+	                                    const QList<TorrentMatchInfo> &matches);
+	void addLocalFileTorrentMatch(const QString &localPath, const TorrentMatchInfo &match);
+	QList<TorrentMatchInfo> getLocalFileTorrentMatches(const QString &localPath) const;
+	void clearLocalFileTorrentMatches(const QString &localPath);
 	bool beginTransaction();
 	bool commitTransaction();
 	void rollbackTransaction();
@@ -478,6 +484,8 @@ public:
 	// Hasher filter settings
 	QString getHasherFilterMasks();
 	void setHasherFilterMasks(const QString& masks);
+	QStringList getTorrentSearchPaths();
+	void setTorrentSearchPaths(const QStringList& paths);
 	
 private:
 	// Helper method for saving settings to database

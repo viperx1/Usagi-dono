@@ -6,11 +6,19 @@
 #include <QWaitCondition>
 #include <QString>
 #include <QQueue>
+#include <atomic>
 #include "hash/ed2k.h"
+#include "torrentfilehash.h"
 
 // Progress update throttle: emit progress signal every N parts to reduce UI overhead
 // This constant should be used by both hasher and UI for consistent progress tracking
 constexpr int HASHER_PROGRESS_UPDATE_INTERVAL = 10;
+
+struct HasherFileJob
+{
+    QString filePath;
+    TorrentHashPlan torrentPlan;
+};
 
 class HasherThread : public QThread
 {
@@ -20,6 +28,7 @@ public:
     ~HasherThread();
     void stop();
     void addFile(const QString &filePath);
+    void addFile(const QString &filePath, const TorrentHashPlan &torrentPlan);
     void stopHashing(); // Interrupt any ongoing hash operation
     int getThreadId() const { return threadId; }
     
@@ -32,17 +41,16 @@ signals:
     void threadStarted(Qt::HANDLE threadId);
     void notifyPartsDone(int threadId, int total, int done);
     void notifyFileHashed(int threadId, ed2k::ed2kfilestruct fileData);
+    void notifyTorrentHashed(int threadId, QString filePath, TorrentHashResult result);
     
 private:
-    void cleanupHasher(); // Helper to clean up hasher instance
-    
     QMutex mutex;
     QWaitCondition condition;
-    QQueue<QString> fileQueue;
+    QQueue<HasherFileJob> fileQueue;
     bool shouldStop;
     int threadId; // Logical thread ID for UI identification
-    ed2k *hasher; // Dedicated hasher instance (lightweight, no DB/network)
     int lastProgressUpdate; // Track last progress update to throttle
+    std::atomic<bool> m_stopRequested{false};
 };
 
 #endif // HASHERTHREAD_H

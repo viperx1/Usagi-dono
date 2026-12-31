@@ -139,6 +139,25 @@ AniDBApi::AniDBApi(QString client_, int clientver_)
 		           "`ed2k_hash` TEXT, "
 		           "`binding_status` INTEGER DEFAULT 0, "
 		           "`file_size` BIGINT)");
+		// Torrent matches are one-to-many per local file.
+		query.exec("CREATE TABLE IF NOT EXISTS `local_file_torrents`("
+		           "`id` INTEGER PRIMARY KEY AUTOINCREMENT, "
+		           "`local_file_id` INTEGER NOT NULL, "
+		           "`torrent_path` TEXT NOT NULL, "
+		           "`torrent_infohash_v1` TEXT DEFAULT '', "
+		           "`torrent_infohash_v2` TEXT DEFAULT '', "
+		           "`torrent_member_path` TEXT DEFAULT '', "
+		           "`torrent_member_offset` INTEGER DEFAULT 0, "
+		           "`torrent_match_status` INTEGER DEFAULT 0, "
+		           "`torrent_blob` BLOB NOT NULL, "
+		           "`torrent_matched_at` INTEGER NOT NULL, "
+		           "UNIQUE(`local_file_id`, `torrent_path`, `torrent_member_path`))");
+		query.exec("CREATE INDEX IF NOT EXISTS `idx_local_file_torrents_local_file_id` "
+		           "ON `local_file_torrents`(`local_file_id`)");
+		query.exec("CREATE TRIGGER IF NOT EXISTS `trg_local_files_delete_torrents` "
+		           "AFTER DELETE ON `local_files` BEGIN "
+		           "DELETE FROM `local_file_torrents` WHERE `local_file_id` = OLD.`id`; "
+		           "END");
 		// Add ed2k_hash column to local_files if it doesn't exist (for existing databases)
 		query.exec("ALTER TABLE `local_files` ADD COLUMN `ed2k_hash` TEXT");
 		// Add binding_status column to local_files if it doesn't exist (for existing databases)
@@ -4076,6 +4095,166 @@ void AniDBApi::batchUpdateLocalFileHashesWithSizes(const QList<QPair<QString, QS
 	// Log summary
 	Logger::log(QString("Batch updated %1 file(s) to status=%2 (all successful)")
 	            .arg(pathHashPairs.size()).arg(status), __FILE__, __LINE__);
+}
+
+void AniDBApi::replaceLocalFileTorrentMatches(const QString &localPath,
+                                              const QList<TorrentMatchInfo> &matches)
+{
+	if (!db.isValid() || !db.isOpen()) {
+		LOG("Database not available, cannot replace local file torrent matches");
+		return;
+	}
+
+	bool foundId = false;
+	int localFileId = 0;
+	{
+		QSqlQuery idQuery(db);
+		idQuery.prepare("SELECT id FROM local_files WHERE path = ?");
+		idQuery.addBindValue(localPath);
+		if (idQuery.exec() && idQuery.next()) {
+			localFileId = idQuery.value(0).toInt();
+			foundId = true;
+		}
+	}
+	if (!foundId) {
+		LOG(QString("Cannot store torrent matches: local file row not found for %1").arg(localPath));
+		return;
+	}
+
+	QSqlQuery control(db);
+	const bool savepointOk = control.exec("SAVEPOINT usagi_torrent_matches");
+	if (!savepointOk) {
+		LOG(QString("Failed to start torrent match savepoint: %1").arg(control.lastError().text()));
+		return;
+	}
+
+	auto rollbackSavepoint = [&]() {
+		control.exec("ROLLBACK TO usagi_torrent_matches");
+		control.exec("RELEASE usagi_torrent_matches");
+	};
+
+	QSqlQuery delQuery(db);
+	delQuery.prepare("DELETE FROM local_file_torrents WHERE local_file_id = ?");
+	delQuery.addBindValue(localFileId);
+	if (!delQuery.exec()) {
+		LOG(QString("Failed to clear old torrent matches for %1: %2")
+		    .arg(localPath).arg(delQuery.lastError().text()));
+		rollbackSavepoint();
+		return;
+	}
+
+	QSqlQuery insertQuery(db);
+	insertQuery.prepare("INSERT OR REPLACE INTO local_file_torrents "
+	                    "(local_file_id, torrent_path, torrent_infohash_v1, torrent_infohash_v2, "
+	                    "torrent_member_path, torrent_member_offset, torrent_match_status, "
+	                    "torrent_blob, torrent_matched_at) "
+	                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+	for (const TorrentMatchInfo &match : matches) {
+		if (match.torrentPath.isEmpty() || match.torrentBlob.isEmpty()) {
+			continue;
+		}
+		insertQuery.addBindValue(localFileId);
+		insertQuery.addBindValue(match.torrentPath);
+		insertQuery.addBindValue(match.infohashV1);
+		insertQuery.addBindValue(match.infohashV2);
+		insertQuery.addBindValue(match.memberPath);
+		insertQuery.addBindValue(match.memberOffset);
+		insertQuery.addBindValue(match.matchStatus);
+		insertQuery.addBindValue(match.torrentBlob);
+		insertQuery.addBindValue(match.matchedAt);
+		if (!insertQuery.exec()) {
+			LOG(QString("Failed to insert torrent match for %1 (%2): %3")
+			    .arg(localPath, match.torrentPath, insertQuery.lastError().text()));
+			rollbackSavepoint();
+			return;
+		}
+	}
+
+	if (!control.exec("RELEASE usagi_torrent_matches")) {
+		LOG(QString("Failed to commit torrent matches for %1: %2")
+		    .arg(localPath).arg(control.lastError().text()));
+		rollbackSavepoint();
+	}
+}
+
+void AniDBApi::addLocalFileTorrentMatch(const QString &localPath, const TorrentMatchInfo &match)
+{
+	if (!db.isValid() || !db.isOpen()) {
+		LOG("Database not available, cannot add local file torrent match");
+		return;
+	}
+	if (match.torrentPath.isEmpty() || match.torrentBlob.isEmpty()) {
+		return;
+	}
+	QSqlQuery query(db);
+	query.prepare("INSERT OR REPLACE INTO local_file_torrents "
+	              "(local_file_id, torrent_path, torrent_infohash_v1, torrent_infohash_v2, "
+	              "torrent_member_path, torrent_member_offset, torrent_match_status, "
+	              "torrent_blob, torrent_matched_at) "
+	              "SELECT id, ?, ?, ?, ?, ?, ?, ?, ? FROM local_files WHERE path = ?");
+	query.addBindValue(match.torrentPath);
+	query.addBindValue(match.infohashV1);
+	query.addBindValue(match.infohashV2);
+	query.addBindValue(match.memberPath);
+	query.addBindValue(match.memberOffset);
+	query.addBindValue(match.matchStatus);
+	query.addBindValue(match.torrentBlob);
+	query.addBindValue(match.matchedAt);
+	query.addBindValue(localPath);
+	if (!query.exec()) {
+		LOG(QString("Failed to add torrent match for %1: %2")
+		    .arg(localPath).arg(query.lastError().text()));
+	}
+}
+
+QList<TorrentMatchInfo> AniDBApi::getLocalFileTorrentMatches(const QString &localPath) const
+{
+	QList<TorrentMatchInfo> matches;
+	if (!db.isValid() || !db.isOpen()) {
+		return matches;
+	}
+	QSqlQuery query(db);
+	query.prepare("SELECT t.torrent_path, t.torrent_infohash_v1, t.torrent_infohash_v2, "
+	              "t.torrent_member_path, t.torrent_member_offset, t.torrent_match_status, "
+	              "t.torrent_blob, t.torrent_matched_at "
+	              "FROM local_file_torrents t "
+	              "JOIN local_files lf ON lf.id = t.local_file_id "
+	              "WHERE lf.path = ? "
+	              "ORDER BY t.torrent_path ASC, t.torrent_member_path ASC");
+	query.addBindValue(localPath);
+	if (!query.exec()) {
+		LOG(QString("Failed to load torrent matches for %1: %2")
+		    .arg(localPath).arg(query.lastError().text()));
+		return matches;
+	}
+	while (query.next()) {
+		TorrentMatchInfo match;
+		match.torrentPath = query.value(0).toString();
+		match.infohashV1 = query.value(1).toString();
+		match.infohashV2 = query.value(2).toString();
+		match.memberPath = query.value(3).toString();
+		match.memberOffset = query.value(4).toLongLong();
+		match.matchStatus = query.value(5).toInt();
+		match.torrentBlob = query.value(6).toByteArray();
+		match.matchedAt = query.value(7).toLongLong();
+		matches.append(match);
+	}
+	return matches;
+}
+
+void AniDBApi::clearLocalFileTorrentMatches(const QString &localPath)
+{
+	if (!db.isValid() || !db.isOpen()) {
+		return;
+	}
+	QSqlQuery query(db);
+	query.prepare("DELETE FROM local_file_torrents WHERE local_file_id = "
+	              "(SELECT id FROM local_files WHERE path = ?)");
+	query.addBindValue(localPath);
+	if (!query.exec()) {
+		LOG(QString("Failed to clear torrent matches for %1: %2")
+		    .arg(localPath).arg(query.lastError().text()));
+	}
 }
 
 QString AniDBApi::getLocalFileHash(QString localPath)

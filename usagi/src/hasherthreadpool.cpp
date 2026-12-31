@@ -7,6 +7,7 @@
 HasherThreadPool::HasherThreadPool(int maxThreads, QObject *parent)
     : QObject(parent), maxThreads(0), nextThreadId(0), activeThreads(0), finishedThreads(0), isStarted(false), isStopping(false), noMoreFiles(false)
 {
+    qRegisterMetaType<TorrentHashResult>("TorrentHashResult");
     // Determine optimal maximum number of threads
     if (maxThreads <= 0)
     {
@@ -32,6 +33,11 @@ HasherThreadPool::~HasherThreadPool()
 }
 
 bool HasherThreadPool::addFile(const QString &filePath)
+{
+    return addFile(filePath, TorrentHashPlan());
+}
+
+bool HasherThreadPool::addFile(const QString &filePath, const TorrentHashPlan &torrentPlan)
 {
     if (!isStarted || isStopping)
     {
@@ -81,7 +87,7 @@ bool HasherThreadPool::addFile(const QString &filePath)
     if (targetWorker != nullptr)
     {
         // Assign to the waiting worker
-        targetWorker->addFile(filePath);
+        targetWorker->addFile(filePath, torrentPlan);
         return true;
     }
     
@@ -261,6 +267,11 @@ void HasherThreadPool::onThreadFileHashed(int threadId, ed2k::ed2kfilestruct fil
     emit notifyFileHashed(threadId, fileData);
 }
 
+void HasherThreadPool::onThreadTorrentHashed(int threadId, QString filePath, TorrentHashResult result)
+{
+    emit notifyTorrentHashed(threadId, filePath, result);
+}
+
 void HasherThreadPool::checkAllThreadsFinished()
 {
     // Must be called with mutex locked
@@ -317,6 +328,8 @@ HasherThread* HasherThreadPool::createThreadAndReturnIt()
             this, &HasherThreadPool::onThreadPartsDone, Qt::QueuedConnection);
     connect(worker, &HasherThread::notifyFileHashed,
             this, &HasherThreadPool::onThreadFileHashed, Qt::QueuedConnection);
+    connect(worker, &HasherThread::notifyTorrentHashed,
+            this, &HasherThreadPool::onThreadTorrentHashed, Qt::QueuedConnection);
     
     workers.append(worker);
     activeThreads++;

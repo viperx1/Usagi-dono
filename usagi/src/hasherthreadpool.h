@@ -8,6 +8,7 @@
 #include <QVector>
 #include <QThread>
 #include "hash/ed2k.h"
+#include "torrentfilehash.h"
 
 class HasherThread;
 
@@ -37,6 +38,7 @@ public:
      * @return true if the file was successfully assigned to a waiting thread, false otherwise
      */
     bool addFile(const QString &filePath);
+    bool addFile(const QString &filePath, const TorrentHashPlan &torrentPlan);
     
     /**
      * Starts the pool to begin processing files.
@@ -77,6 +79,7 @@ public:
      * Returns true if any worker thread is currently running.
      */
     bool isRunning() const;
+    bool stopping() const { return isStopping; }
     
 signals:
     /**
@@ -115,6 +118,7 @@ signals:
      * @param fileData Hashed file information
      */
     void notifyFileHashed(int threadId, ed2k::ed2kfilestruct fileData);
+    void notifyTorrentHashed(int threadId, QString filePath, TorrentHashResult result);
     
 private slots:
     void onThreadRequestNextFile();
@@ -123,6 +127,7 @@ private slots:
     void onThreadStarted(Qt::HANDLE threadId);
     void onThreadPartsDone(int threadId, int total, int done);
     void onThreadFileHashed(int threadId, ed2k::ed2kfilestruct fileData);
+    void onThreadTorrentHashed(int threadId, QString filePath, TorrentHashResult result);
     
 private:
     void checkAllThreadsFinished();

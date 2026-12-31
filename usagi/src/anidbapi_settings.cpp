@@ -266,3 +266,13 @@ void AniDBApi::setHasherFilterMasks(const QString& masks)
 	// Keep legacy field in sync for backward compatibility
 	AniDBApi::hasherFilterMasks = masks;
 }
+
+QStringList AniDBApi::getTorrentSearchPaths()
+{
+	return m_settings.getTorrentSearchPaths();
+}
+
+void AniDBApi::setTorrentSearchPaths(const QStringList& paths)
+{
+	m_settings.setTorrentSearchPaths(paths);
+}

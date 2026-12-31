@@ -28,6 +28,10 @@ set(SOURCES
     src/hasherthreadpool.cpp
     src/hash/md4.cpp
     src/hash/ed2k.cpp
+    src/hash/filehashsession.cpp
+    src/torrentmetadata.cpp
+    src/torrentmatcher.cpp
+    src/torrentmatcherworker.cpp
     src/anidbapi_settings.cpp
     src/Qt-AES-master/qaesencryption.cpp
     src/crashlog.cpp
@@ -91,6 +95,12 @@ set(HEADERS
     src/hasherthreadpool.h
     src/hash/md4.h
     src/hash/ed2k.h
+    src/hash/filehashsession.h
+    src/torrentfilehash.h
+    src/torrentmetadata.h
+    src/torrentmatcher.h
+    src/torrentmatcherworker.h
+    src/torrentmatchinfo.h
     src/Qt-AES-master/qaesencryption.h
     src/crashlog.h
     src/epno.h

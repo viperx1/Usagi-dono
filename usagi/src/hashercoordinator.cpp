@@ -2,7 +2,9 @@
 #include "window.h"
 #include "anidbapi.h"
 #include "hasherthreadpool.h"
+#include "torrentmatcherworker.h"
 #include "logger.h"
+#include <QThread>
 #include "mainlooppping.h"
 #include <QElapsedTimer>
 #include <QFileDialog>
@@ -26,10 +28,33 @@ const int HasherCoordinator::HASHED_FILES_TIME_BUDGET_MS;
 HasherCoordinator::HasherCoordinator(AniDBApi *adbapi, QWidget *parent)
     : QObject(parent)
     , m_adbapi(adbapi)
+    , m_torrentThread(nullptr)
+    , m_torrentWorker(nullptr)
+    , m_nextTorrentRequestId(0)
     , m_totalHashParts(0)
     , m_completedHashParts(0)
     , m_hasherThreadPool(hasherThreadPool)
 {
+    qRegisterMetaType<TorrentHashResult>("TorrentHashResult");
+    qRegisterMetaType<TorrentHashPlan>("TorrentHashPlan");
+    qRegisterMetaType<TorrentMatchInfo>("TorrentMatchInfo");
+    qRegisterMetaType<QList<TorrentMatchInfo>>("QList<TorrentMatchInfo>");
+    m_torrentThread = new QThread(this);
+    m_torrentWorker = new TorrentMatcherWorker(adbapi ? adbapi->getTorrentSearchPaths() : QStringList());
+    m_torrentWorker->moveToThread(m_torrentThread);
+    connect(this, &HasherCoordinator::torrentPlanRequested,
+            m_torrentWorker, &TorrentMatcherWorker::requestHashPlan, Qt::QueuedConnection);
+    connect(this, &HasherCoordinator::torrentEvaluateRequested,
+            m_torrentWorker, &TorrentMatcherWorker::requestEvaluate, Qt::QueuedConnection);
+    connect(m_torrentWorker, &TorrentMatcherWorker::hashPlanReady,
+            this, &HasherCoordinator::onTorrentPlanReady, Qt::QueuedConnection);
+    connect(m_torrentWorker, &TorrentMatcherWorker::evaluationReady,
+            this, &HasherCoordinator::onTorrentEvaluationReady, Qt::QueuedConnection);
+    connect(this, &HasherCoordinator::torrentSearchPathsChanged,
+            m_torrentWorker, &TorrentMatcherWorker::setSearchPaths, Qt::QueuedConnection);
+    connect(m_torrentThread, &QThread::finished,
+            m_torrentWorker, &QObject::deleteLater);
+    m_torrentThread->start();
     m_hashedFileColor = QColor(Qt::yellow);
     
     // Create timer for deferred processing
@@ -43,6 +68,13 @@ HasherCoordinator::HasherCoordinator(AniDBApi *adbapi, QWidget *parent)
 
 HasherCoordinator::~HasherCoordinator()
 {
+    if (m_torrentThread) {
+        m_torrentThread->quit();
+        m_torrentThread->wait();
+    }
+    m_torrentWorker = nullptr; // deleted by the thread-finished connection
+    delete m_torrentThread;
+    m_torrentThread = nullptr;
     // Widgets are deleted by Qt parent-child relationship
 }
 
@@ -203,6 +235,7 @@ void HasherCoordinator::setupConnections()
         connect(m_hasherThreadPool, &HasherThreadPool::requestNextFile, this, &HasherCoordinator::provideNextFileToHash);
         connect(m_hasherThreadPool, &HasherThreadPool::notifyPartsDone, this, &HasherCoordinator::onProgressUpdate);
         connect(m_hasherThreadPool, &HasherThreadPool::notifyFileHashed, this, &HasherCoordinator::onFileHashed);
+        connect(m_hasherThreadPool, &HasherThreadPool::notifyTorrentHashed, this, &HasherCoordinator::onTorrentHashed);
         connect(m_hasherThreadPool, &HasherThreadPool::finished, this, &HasherCoordinator::onHashingFinished);
     }
 }
@@ -643,6 +676,117 @@ void HasherCoordinator::onFileHashed(int /*threadId*/, ed2k::ed2kfilestruct file
     queueHashedFileForProcessing(task);
 }
 
+void HasherCoordinator::onTorrentHashed(int /*threadId*/, QString filePath, TorrentHashResult result)
+{
+    m_torrentResults.insert(filePath, result);
+}
+
+void HasherCoordinator::setTorrentSearchPaths(const QStringList &paths)
+{
+    emit torrentSearchPathsChanged(paths);
+}
+
+void HasherCoordinator::onTorrentPlanReady(quint64 requestId, QString localPath, TorrentHashPlan plan)
+{
+    Q_UNUSED(requestId);
+    int row = -1;
+    const auto it = m_rowIndexByPath.constFind(localPath);
+    if (it != m_rowIndexByPath.constEnd()) {
+        const int candidate = it.value();
+        if (candidate >= 0 && candidate < m_hashes->rowCount()) {
+            QTableWidgetItem *pathItem = m_hashes->item(candidate, 2);
+            QTableWidgetItem *progressItem = m_hashes->item(candidate, 1);
+            if (pathItem && pathItem->text() == localPath
+                && progressItem && progressItem->text() == "0.1") {
+                row = candidate;
+            }
+        }
+    }
+
+    if (row < 0) {
+        // The row was removed or the hashing run was stopped while the plan
+        // was being resolved. Feed another waiting worker if possible.
+        if (m_hasherThreadPool && m_hasherThreadPool->isRunning()
+            && !m_hasherThreadPool->stopping()) {
+            provideNextFileToHash();
+        }
+        return;
+    }
+
+    if (m_hasherThreadPool && m_hasherThreadPool->addFile(localPath, plan)) {
+        return;
+    }
+
+    if (QTableWidgetItem *progressItem = m_hashes->item(row, 1)) {
+        progressItem->setText("0");
+    }
+    if (m_hasherThreadPool && m_hasherThreadPool->isRunning()
+        && !m_hasherThreadPool->stopping()) {
+        provideNextFileToHash();
+    }
+}
+
+void HasherCoordinator::onTorrentEvaluationReady(quint64 requestId, int row,
+                                                 QString localPath, qint64 fileSize,
+                                                 QList<TorrentMatchInfo> matches,
+                                                 bool usedFallback)
+{
+    Q_UNUSED(requestId);
+    Q_UNUSED(fileSize);
+    m_pendingTorrentEvaluations.remove(localPath);
+
+    int currentRow = -1;
+    for (int i = 0; i < m_hashes->rowCount(); ++i) {
+        QTableWidgetItem *pathItem = m_hashes->item(i, 2);
+        if (pathItem && pathItem->text() == localPath) {
+            currentRow = i;
+            break;
+        }
+    }
+    if (currentRow < 0) {
+        LOG(QString("HasherCoordinator: discarding torrent evaluation for removed row %1")
+            .arg(localPath));
+        return;
+    }
+    Q_UNUSED(row);
+
+    if (m_adbapi) {
+        m_adbapi->replaceLocalFileTorrentMatches(localPath, matches);
+    }
+    updateRowTorrentTooltip(currentRow, matches);
+    LOG(QString("HasherCoordinator: torrent evaluation completed for %1 (%2 match(es), mode=%3)")
+        .arg(localPath).arg(matches.size()).arg(usedFallback ? "fallback" : "single-pass"));
+}
+
+void HasherCoordinator::updateRowTorrentTooltip(int row, const QList<TorrentMatchInfo> &matches)
+{
+    if (row < 0 || row >= m_hashes->rowCount()) {
+        return;
+    }
+    QStringList lines;
+    lines << QString("Torrents: %1 match%2")
+                 .arg(matches.size())
+                 .arg(matches.size() == 1 ? QString() : QString("es"));
+    for (const TorrentMatchInfo &match : matches) {
+        QString status;
+        switch (match.matchStatus) {
+        case 1: status = "exact v1"; break;
+        case 2: status = "exact v2"; break;
+        case 3: status = "assumed v1"; break;
+        default: status = "unmatched"; break;
+        }
+        lines << QString("%1  %2  v1:%3  v2:%4")
+                     .arg(status, match.torrentPath, match.infohashV1, match.infohashV2);
+    }
+    const QString tooltip = lines.join('\n');
+    if (QTableWidgetItem *nameItem = m_hashes->item(row, 0)) {
+        nameItem->setToolTip(tooltip);
+    }
+    if (QTableWidgetItem *pathItem = m_hashes->item(row, 2)) {
+        pathItem->setToolTip(tooltip);
+    }
+}
+
 void HasherCoordinator::onProgressUpdate(int threadId, int total, int done)
 {
     // Update individual thread progress bar
@@ -726,16 +870,24 @@ void HasherCoordinator::provideNextFileToHash()
         
         if(progress == "0" && existingHash.isEmpty())
         {
-            QString filePath = m_hashes->item(i, 2)->text();
-            
-            // Try to assign the file to a waiting thread
-            // addFile() will return true if a thread was waiting and received the file
-            if (m_hasherThreadPool && m_hasherThreadPool->addFile(filePath))
-            {
-                // File was successfully assigned to a waiting thread
-                // Now mark it as 0.1 to show it's being processed
-                QTableWidgetItem *itemProgressAssigned = new QTableWidgetItem(QString("0.1"));
-                m_hashes->setItem(i, 1, itemProgressAssigned);
+            QTableWidgetItem *pathItem = m_hashes->item(i, 2);
+            const QString filePath = pathItem->text();
+            qint64 fileSize = pathItem->data(Qt::UserRole).toLongLong();
+            if (fileSize < 0) {
+                const QFileInfo info(filePath);
+                fileSize = info.exists() ? info.size() : 0;
+            }
+            if (QTableWidgetItem *progressItem = m_hashes->item(i, 1)) {
+                progressItem->setText("0.1");
+            } else {
+                m_hashes->setItem(i, 1, new QTableWidgetItem("0.1"));
+            }
+            if (m_torrentWorker) {
+                emit torrentPlanRequested(++m_nextTorrentRequestId, filePath, fileSize);
+            } else if (!m_hasherThreadPool || !m_hasherThreadPool->addFile(filePath, TorrentHashPlan())) {
+                if (QTableWidgetItem *progressItem = m_hashes->item(i, 1)) {
+                    progressItem->setText("0");
+                }
             }
             return;
         }
@@ -898,8 +1050,17 @@ void HasherCoordinator::processPendingHashedFiles()
             const HashingTask &task = tasksToProcess[nextTaskIndex];
             const int row = task.rowIndex();
             if (row < 0 || row >= m_hashes->rowCount()) {
+                m_torrentResults.remove(task.filePath());
                 processedCount++;
                 continue;
+            }
+
+            const TorrentHashResult torrentResult = m_torrentResults.take(task.filePath());
+            if (m_torrentWorker && !m_pendingTorrentEvaluations.contains(task.filePath())) {
+                m_pendingTorrentEvaluations.insert(task.filePath());
+                emit torrentEvaluateRequested(++m_nextTorrentRequestId, row,
+                                              task.filePath(), task.fileSize(),
+                                              torrentResult);
             }
 
             // Mark as hashed in UI (use pre-allocated color object)

@@ -19,16 +19,21 @@
 #include <QStringList>
 #include <QList>
 #include <QHash>
+#include <QSet>
 #include <QRegularExpression>
 #include <QTableWidget>
 #include <QUrl>
 #include "hash/ed2k.h"
 #include "hashingtask.h"
 #include "progresstracker.h"
+#include "torrentfilehash.h"
+#include "torrentmatchinfo.h"
 
 // Forward declarations
 class AniDBApi;
 class HasherThreadPool;
+class TorrentMatcherWorker;
+class QThread;
 class hashes_;
 
 /**
@@ -86,6 +91,7 @@ public:
     QStringList getFilesNeedingHash();
     void setupHashingProgress(const QStringList &files);
     void queueHashedFileForProcessing(const HashingTask &task);
+    void setTorrentSearchPaths(const QStringList &paths);
     
 signals:
     // Signal to notify when hashing is finished
@@ -93,6 +99,12 @@ signals:
     
     // Signal to notify when a file is linked to mylist (for card updates)
     void fileLinkedToMylist(int lid);
+
+    // Internal requests to the background torrent matcher thread
+    void torrentPlanRequested(quint64 requestId, QString localPath, qint64 fileSize);
+    void torrentEvaluateRequested(quint64 requestId, int row, QString localPath,
+                                  qint64 fileSize, TorrentHashResult result);
+    void torrentSearchPathsChanged(QStringList paths);
     
 public slots:
     // File selection slots
@@ -107,6 +119,11 @@ public slots:
     
     // Notification slots from hasher threads
     void onFileHashed(int threadId, ed2k::ed2kfilestruct fileData);
+    void onTorrentHashed(int threadId, QString filePath, TorrentHashResult result);
+    void onTorrentPlanReady(quint64 requestId, QString localPath, TorrentHashPlan plan);
+    void onTorrentEvaluationReady(quint64 requestId, int row, QString localPath,
+                                  qint64 fileSize, QList<TorrentMatchInfo> matches,
+                                  bool usedFallback);
     void onProgressUpdate(int threadId, int total, int done);
     void onHashingFinished();
     
@@ -128,6 +145,7 @@ private:
     void processPendingHashedFiles();
     int findRowForHashedFile(const ed2k::ed2kfilestruct &fileData);
     void maybeEmitHashingFinished();
+    void updateRowTorrentTooltip(int row, const QList<TorrentMatchInfo> &matches);
     
     // UI Widgets
     QWidget *m_pageHasherParent;
@@ -160,6 +178,11 @@ private:
     
     // Reference to AniDBApi (not owned)
     AniDBApi *m_adbapi;
+    QThread *m_torrentThread;
+    TorrentMatcherWorker *m_torrentWorker;
+    quint64 m_nextTorrentRequestId;
+    QHash<QString, TorrentHashResult> m_torrentResults;
+    QSet<QString> m_pendingTorrentEvaluations;
     
     // Progress tracking
     ProgressTracker m_hashingProgress;

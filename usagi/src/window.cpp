@@ -1084,8 +1084,18 @@ Window::Window()
                                            "and those matching the filter patterns will be removed from the list.\n"
                                            "This helps keep the unknown files list clean after filter changes.");
     
+    QLabel *torrentSearchPathsLabel = new QLabel("Torrent search paths (semicolon-separated):");
+    torrentSearchPathsLabel->setToolTip("Additional directories scanned for .torrent files.\n"
+                                        "The hashed file's own directory and nearby parent directories are always searched.");
+    QLineEdit *torrentSearchPathsEdit = new QLineEdit();
+    torrentSearchPathsEdit->setObjectName("torrentSearchPathsEdit");
+    torrentSearchPathsEdit->setText(adbapi->getTorrentSearchPaths().join(';'));
+    torrentSearchPathsEdit->setPlaceholderText("D:/download/torrent;E:/torrents");
+
     hasherFilterLayout->addWidget(hasherFilterLabel);
     hasherFilterLayout->addWidget(hasherFilterMasksEdit);
+    hasherFilterLayout->addWidget(torrentSearchPathsLabel);
+    hasherFilterLayout->addWidget(torrentSearchPathsEdit);
     hasherFilterLayout->addWidget(rescanUnknownFilesCheckbox);
     
     settingsMainLayout->addWidget(hasherFilterGroup);
@@ -3199,6 +3209,22 @@ void Window::saveSettings()
 		adbapi->setPreferredResolution(resolutionCombo->currentText());
 	}
 	
+	QLineEdit *torrentSearchPathsEdit = this->findChild<QLineEdit*>("torrentSearchPathsEdit");
+	if (torrentSearchPathsEdit) {
+		QStringList torrentPaths;
+		const QStringList rawPaths = torrentSearchPathsEdit->text().split(';', Qt::SkipEmptyParts);
+		for (const QString &path : rawPaths) {
+			const QString trimmed = path.trimmed();
+			if (!trimmed.isEmpty() && !torrentPaths.contains(trimmed)) {
+				torrentPaths.append(trimmed);
+			}
+		}
+		adbapi->setTorrentSearchPaths(torrentPaths);
+		if (hasherCoordinator) {
+			hasherCoordinator->setTorrentSearchPaths(torrentPaths);
+		}
+	}
+
 	// Save hasher filter masks
 	QLineEdit *hasherFilterMasksEdit = this->findChild<QLineEdit*>("hasherFilterMasksEdit");
 	QCheckBox *rescanUnknownFilesCheckbox = this->findChild<QCheckBox*>("rescanUnknownFilesCheckbox");

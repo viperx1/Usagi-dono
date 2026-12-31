@@ -88,6 +88,10 @@ endfunction()
 set(USAGI_TEST_CORE_SOURCES
     ../usagi/src/hash/md4.cpp
     ../usagi/src/hash/ed2k.cpp
+    ../usagi/src/hash/filehashsession.cpp
+    ../usagi/src/torrentmetadata.cpp
+    ../usagi/src/torrentmatcher.cpp
+    ../usagi/src/torrentmatcherworker.cpp
     ../usagi/src/logger.cpp
     ../usagi/src/mainlooppping.cpp
     ../usagi/src/mask.cpp
@@ -140,6 +144,12 @@ set(USAGI_TEST_CORE_SOURCES
     ../usagi/src/deletionhistoryentry.h
     ../usagi/src/hash/md4.h
     ../usagi/src/hash/ed2k.h
+    ../usagi/src/hash/filehashsession.h
+    ../usagi/src/torrentfilehash.h
+    ../usagi/src/torrentmetadata.h
+    ../usagi/src/torrentmatcher.h
+    ../usagi/src/torrentmatcherworker.h
+    ../usagi/src/torrentmatchinfo.h
     ../usagi/src/logger.h
     ../usagi/src/mainlooppping.h
     ../usagi/src/mask.h
@@ -2124,6 +2134,131 @@ if(WIN32)
 endif()
 
 add_test(NAME test_mainloop_ping COMMAND test_mainloop_ping -v2)
+
+# Test: single-pass ED2K + torrent hashing with member offset
+set(TORRENT_HASHING_SINGLE_PASS_TEST_SOURCES
+    test_torrent_hashing_single_pass.cpp
+)
+
+set(TORRENT_HASHING_SINGLE_PASS_TEST_HEADERS
+)
+
+add_executable(test_torrent_hashing_single_pass ${TORRENT_HASHING_SINGLE_PASS_TEST_SOURCES} ${TORRENT_HASHING_SINGLE_PASS_TEST_HEADERS})
+skip_automoc_for_usagi_sources(test_torrent_hashing_single_pass)
+
+target_link_libraries(test_torrent_hashing_single_pass PRIVATE
+    Qt6::Core
+    Qt6::Test
+    Qt6::Sql
+)
+
+target_include_directories(test_torrent_hashing_single_pass PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src
+)
+
+if(WIN32)
+    target_link_options(test_torrent_hashing_single_pass PRIVATE
+        "-Wl,--subsystem,console"
+    )
+
+    get_target_property(qt_core_type Qt6::Core TYPE)
+    if(qt_core_type STREQUAL "STATIC_LIBRARY")
+        qt_import_plugins(test_torrent_hashing_single_pass
+            INCLUDE
+                Qt::QWindowsIntegrationPlugin
+                Qt::QWindowsVistaStylePlugin
+                Qt::QSQLiteDriverPlugin
+        )
+    endif()
+endif()
+
+add_test(NAME test_torrent_hashing_single_pass COMMAND test_torrent_hashing_single_pass -v2)
+
+# Test: torrent metadata parsing, matching policies, and database storage
+set(TORRENT_METADATA_TEST_SOURCES
+    test_torrent_metadata.cpp
+)
+
+set(TORRENT_METADATA_TEST_HEADERS
+)
+
+add_executable(test_torrent_metadata ${TORRENT_METADATA_TEST_SOURCES} ${TORRENT_METADATA_TEST_HEADERS})
+skip_automoc_for_usagi_sources(test_torrent_metadata)
+
+target_link_libraries(test_torrent_metadata PRIVATE
+    Qt6::Core
+    Qt6::Test
+    Qt6::Sql
+)
+
+target_include_directories(test_torrent_metadata PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src
+)
+
+if(WIN32)
+    target_link_options(test_torrent_metadata PRIVATE
+        "-Wl,--subsystem,console"
+    )
+
+    get_target_property(qt_core_type Qt6::Core TYPE)
+    if(qt_core_type STREQUAL "STATIC_LIBRARY")
+        qt_import_plugins(test_torrent_metadata
+            INCLUDE
+                Qt::QWindowsIntegrationPlugin
+                Qt::QWindowsVistaStylePlugin
+                Qt::QSQLiteDriverPlugin
+        )
+    endif()
+endif()
+
+add_test(NAME test_torrent_metadata COMMAND test_torrent_metadata -v2)
+
+# Test: HasherCoordinator asynchronous torrent mapping integration
+set(TORRENT_HASHER_INTEGRATION_TEST_SOURCES
+    test_torrent_hasher_integration.cpp
+    test_stubs.cpp
+)
+
+set(TORRENT_HASHER_INTEGRATION_TEST_HEADERS
+    test_hashes_stub.h
+)
+
+add_executable(test_torrent_hasher_integration ${TORRENT_HASHER_INTEGRATION_TEST_SOURCES} ${TORRENT_HASHER_INTEGRATION_TEST_HEADERS})
+skip_automoc_for_usagi_sources(test_torrent_hasher_integration)
+
+target_compile_definitions(test_torrent_hasher_integration PRIVATE CRYPTOPP_DEBUG=0)
+
+target_link_libraries(test_torrent_hasher_integration PRIVATE
+    Qt6::Core
+    Qt6::Test
+    Qt6::Sql
+    Qt6::Widgets
+    Qt6::Network
+    Qt6::Gui
+    z
+)
+
+target_include_directories(test_torrent_hasher_integration PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../usagi/src
+)
+
+if(WIN32)
+    target_link_options(test_torrent_hasher_integration PRIVATE
+        "-Wl,--subsystem,console"
+    )
+
+    get_target_property(qt_core_type Qt6::Core TYPE)
+    if(qt_core_type STREQUAL "STATIC_LIBRARY")
+        qt_import_plugins(test_torrent_hasher_integration
+            INCLUDE
+                Qt::QWindowsIntegrationPlugin
+                Qt::QWindowsVistaStylePlugin
+                Qt::QSQLiteDriverPlugin
+        )
+    endif()
+endif()
+
+add_test(NAME test_torrent_hasher_integration COMMAND test_torrent_hasher_integration -v2)
 
 # ==========================================================
 # LINK TEST EXECUTABLES TO SHARED CORE
