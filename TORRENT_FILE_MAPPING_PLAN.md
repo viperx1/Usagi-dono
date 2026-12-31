@@ -2,8 +2,9 @@
 
 ## Goal
 
-When a local file is hashed, map it to the exact `.torrent` that contains its
-content and store the full `.torrent` file in that file's `local_files` entry.
+When a local file is hashed, map it to every `.torrent` whose content matches
+and attach the full raw `.torrent` bytes to that file's `local_files` entry.
+If the file appears in multiple matching torrents, all of them are stored.
 
 The mapping must be content-based. The local filename does not have to match the
 torrent's filename or path.
@@ -14,8 +15,8 @@ In scope:
 
 - Parse v1, v2 (BEP 52), and hybrid `.torrent` files.
 - Match a local file against single-file and multi-file torrents.
-- Store the full raw `.torrent` bytes plus mapping metadata on the matching
-  `local_files` row.
+- Store the full raw `.torrent` bytes plus mapping metadata for every matching
+  torrent, attached to the matching `local_files` row.
 - Run matching asynchronously after hashing without blocking the UI.
 - Find torrents from nearby directories and user-configured torrent locations.
 - Add logging and tests.
@@ -25,8 +26,8 @@ Out of scope for the initial implementation:
 - Seeding or communicating with trackers/peers.
 - Downloading missing torrent files.
 - Automatically deleting or rewriting `.torrent` files.
-- Normalizing duplicate `.torrent` blobs into a separate blob table. This can be
-  added later without changing the matcher interface.
+- Deduplicating identical `.torrent` blobs across files/matches into a shared
+  blob store. Each accepted match stores its own raw `.torrent` bytes initially.
 
 ## Existing Flow and Hook Points
 
@@ -50,38 +51,61 @@ Both paths must eventually enqueue a background torrent-matching job.
 
 ## Data Model
 
-### `local_files` additions
+### `local_file_torrents` table (one-to-many)
 
-Add these columns to `local_files`:
+A local file can match multiple torrents, so store matches in a child table
+attached to the `local_files` entry rather than as single columns on
+`local_files`.
 
-| Column | Type | Meaning |
-|---|---|---|
-| `torrent_path` | `TEXT` | Path of the source `.torrent` file on disk |
-| `torrent_infohash_v1` | `TEXT` | Lowercase hex SHA-1 infohash, empty if no v1 info |
-| `torrent_infohash_v2` | `TEXT` | Lowercase hex SHA-256 infohash, empty if no v2 info |
-| `torrent_member_path` | `TEXT` | File path inside a multi-file torrent; empty for single-file torrents |
-| `torrent_match_status` | `INTEGER` | `0=none`, `1=exact_v1`, `2=exact_v2`, `3=partial_v1` |
-| `torrent_blob` | `BLOB` | Full raw bytes of the matched `.torrent` file |
-| `torrent_matched_at` | `INTEGER` | Unix timestamp of latest successful mapping |
+```sql
+CREATE TABLE IF NOT EXISTS `local_file_torrents` (
+    `id` INTEGER PRIMARY KEY AUTOINCREMENT,
+    `local_file_id` INTEGER NOT NULL,
+    `torrent_path` TEXT NOT NULL,
+    `torrent_infohash_v1` TEXT DEFAULT '',
+    `torrent_infohash_v2` TEXT DEFAULT '',
+    `torrent_member_path` TEXT DEFAULT '',
+    `torrent_match_status` INTEGER DEFAULT 0,
+    `torrent_blob` BLOB NOT NULL,
+    `torrent_matched_at` INTEGER NOT NULL,
+    UNIQUE(`local_file_id`, `torrent_path`, `torrent_member_path`)
+);
+CREATE INDEX IF NOT EXISTS `idx_local_file_torrents_local_file_id`
+    ON `local_file_torrents`(`local_file_id`);
+```
+
+Field meanings:
+
+| Column | Meaning |
+|---|---|
+| `local_file_id` | References `local_files.id` for the hashed file |
+| `torrent_path` | Path of the source `.torrent` file on disk |
+| `torrent_infohash_v1` | Lowercase hex SHA-1 infohash, empty if no v1 info |
+| `torrent_infohash_v2` | Lowercase hex SHA-256 infohash, empty if no v2 info |
+| `torrent_member_path` | File path inside a multi-file torrent; empty for single-file torrents |
+| `torrent_match_status` | `0=unmatched`, `1=exact_v1`, `2=exact_v2`, `3=assumed_v1` |
+| `torrent_blob` | Full raw bytes of the matched `.torrent` file |
+| `torrent_matched_at` | Unix timestamp of latest successful mapping |
 
 Migration rules:
 
-- Add columns to the `CREATE TABLE local_files` definition for new databases.
-- Add `ALTER TABLE local_files ADD COLUMN ...` migrations for existing
-  databases, following the existing `AniDBApi` schema setup style.
-- Ignore duplicate-column migration errors like the existing migrations do.
+- Create `local_file_torrents` and its index in `AniDBApi` schema setup.
+- No changes are required to existing `local_files` columns.
+- Delete child rows when a `local_files` row is removed, either via an explicit
+  cleanup helper or `ON DELETE CASCADE` when foreign keys are enabled.
 
 Initial storage policy:
 
-- Store the full `.torrent` bytes in each mapped `local_files` row as requested.
-- A multi-file torrent mapped to several episode files may temporarily duplicate
-  the same blob across rows. If database growth becomes a concern, introduce a
-  `torrent_blobs` table keyed by a blob hash and keep a foreign key/reference in
-  `local_files`.
+- Store one child row per accepted matching torrent, including the full raw
+  `.torrent` bytes.
+- A `.torrent` containing multiple local files gets one child row per mapped
+  file, each with its own `torrent_member_path` and full `.torrent` blob.
+- If the same local file matches multiple `.torrent` files, all matches are
+  stored.
 
 ### `AniDBApi` helpers
 
-Add a struct/method pair, for example:
+Add a struct and one-to-many helpers, for example:
 
 ```cpp
 struct TorrentMatchInfo {
@@ -89,17 +113,22 @@ struct TorrentMatchInfo {
     QString infohashV1;
     QString infohashV2;
     QString memberPath;
-    int matchStatus = 0; // 0=none, 1=exact_v1, 2=exact_v2, 3=partial_v1
+    int matchStatus = 0; // 0=unmatched, 1=exact_v1, 2=exact_v2, 3=assumed_v1
     QByteArray torrentBlob;
     qint64 matchedAt = 0;
 };
 
-void setLocalFileTorrentMatch(const QString &localPath,
+void replaceLocalFileTorrentMatches(const QString &localPath,
+                                    const QList<TorrentMatchInfo> &matches);
+void addLocalFileTorrentMatch(const QString &localPath,
                               const TorrentMatchInfo &match);
-TorrentMatchInfo getLocalFileTorrentMatch(const QString &localPath) const;
+QList<TorrentMatchInfo> getLocalFileTorrentMatches(const QString &localPath) const;
+void clearLocalFileTorrentMatches(const QString &localPath);
 ```
 
-Also add a clear/reset helper for failed or removed matches.
+`replaceLocalFileTorrentMatches` is used for a completed matching pass so stale
+matches are removed while all current matches are inserted together in one
+transaction.
 
 ## Torrent Metadata Module
 
@@ -174,7 +203,8 @@ Match by data, not filename. File length and candidate path are prefilters only.
 3. For v2: verify the file Merkle root and piece layer.
 4. Result: exact match (`exact_v1` or `exact_v2`).
 
-Renaming the local file must not prevent a match.
+Renaming the local file must not prevent a match. Every matching torrent is
+accepted and stored; do not stop after the first match.
 
 ### Multi-file v2/hybrid torrent
 
@@ -183,7 +213,7 @@ Renaming the local file must not prevent a match.
 3. Compare with the member's `pieces root`.
 4. Verify the corresponding `piece layers` entry.
 5. Result: exact match using the single local file alone, no neighboring files
-   required.
+   required. Every matching torrent is accepted and stored.
 
 ### Multi-file v1-only torrent
 
@@ -196,14 +226,19 @@ stream exist.
 4. If all neighboring bytes are available in the torrent layout, assemble/stream
    the required pieces and verify them for an exact match.
 5. If only the single member exists:
-   - Record `partial_v1` if all fully contained pieces match and length matches.
-   - Boundary pieces remain unverified; do not claim exact proof.
-   - Use path/name only as a hint, not as proof.
+   - The member's first and/or last piece may be unverifiable because they span
+     bytes from missing neighboring files.
+   - If every other fully contained piece matches and the length matches, accept
+     the file as a match.
+   - Store the match with status `assumed_v1`, the full `.torrent` blob, and log
+     which boundary pieces were unverifiable.
+   - Use path/name only as a hint, not as proof beyond the piece checks.
+   - If there are zero fully verifiable interior pieces (for example, a tiny
+     file spans only boundary pieces), do not treat it as accepted without
+     additional evidence.
 
-Default initial policy for `partial_v1`: store the match with status
-`partial_v1`, full torrent blob, and log that boundary pieces were not
-independently verifiable. This behavior can be changed to leave such entries
-unmatched if stricter policy is preferred.
+All accepted v1-only matches — exact and assumed — are stored, even when
+multiple torrents match.
 
 ## Torrent Discovery and Indexing
 
@@ -251,14 +286,16 @@ Worker behavior:
 1. Resolve candidate torrents from discovery/index.
 2. Prefilter by file/member length.
 3. Parse and verify candidates according to the matching policy.
-4. Choose the best exact match:
-   - Prefer `exact_v2`/hybrid over `exact_v1`.
-   - Prefer exact over partial.
-   - Deterministic tie-breaker (e.g. sorted torrent path) if multiple identical
-     exact matches exist.
-5. Call `AniDBApi::setLocalFileTorrentMatch(...)` on the main/database thread
-   with the full raw `.torrent` bytes.
-6. Log result and emit a signal for optional UI update.
+4. Collect **all** accepted matches:
+   - `exact_v2` (including hybrid with valid v2 root)
+   - `exact_v1`
+   - `assumed_v1` (v1 boundary pieces unverifiable, all other pieces matched)
+   - Do not pick only one; multiple matching torrents must all be retained.
+   - Sort the result deterministically for logging/storage consistency, but do
+     not discard matches.
+5. Call `AniDBApi::replaceLocalFileTorrentMatches(...)` on the main/database
+   thread with every accepted match and its full raw `.torrent` bytes.
+6. Log all matches and emit a signal for optional UI update.
 
 Safety:
 
@@ -291,7 +328,10 @@ When a row has a preloaded hash and goes through deferred processing:
 
 When matcher completes:
 
-- Write match columns and blob via `AniDBApi`.
+- Replace all stored matches for that local file in one transaction via
+  `AniDBApi::replaceLocalFileTorrentMatches(...)`.
+- Store one `local_file_torrents` row per accepted torrent, each with full
+  `.torrent` bytes.
 - Update row tooltip/status in the hashes table if present.
 - Do not block hashing completion waiting for unmatched files; track pending
   match jobs separately so `hashingFinished` still means ED2K hashing is done
@@ -304,17 +344,16 @@ Minimal initial UI:
 
 - Show a short torrent status in an existing hashes row tooltip or optional
   column:
-  - `Torrent: exact v2`
-  - `Torrent: exact v1`
-  - `Torrent: partial v1`
-  - torrent name/path and infohash
+  - `Torrents: 2 matches` when multiple
+  - per-match status: `exact v2`, `exact v1`, `assumed v1`
+  - each matched torrent name/path and infohash
 - No new blocking dialogs.
 
 Optional later:
 
-- Detail dialog showing the stored `.torrent` metadata.
-- Context action to export/copy the stored `.torrent` blob.
-- Filter by torrent mapping status.
+- Detail dialog showing all stored `.torrent` matches and metadata.
+- Context action to export/copy a stored `.torrent` blob.
+- Filter by torrent mapping status/count.
 
 ## Logging
 
@@ -325,8 +364,10 @@ Log:
 - Torrent search root/index count.
 - Candidate count for a hashed file.
 - Verification result per candidate at debug level (length, piece/root match).
-- Final match status, chosen torrent path, infohash v1/v2, member path.
-- Partial-v1 reason (missing neighbor files/boundary pieces).
+- All accepted matches, their status, torrent path, infohash v1/v2, and member
+  path.
+- Assumed-v1 reason (first/last boundary piece unverifiable due to missing
+  neighbor files).
 - Parse/IO errors and skipped malformed torrents.
 
 Do not log full `.torrent` binary data.
@@ -369,26 +410,33 @@ Do not log full `.torrent` binary data.
    - one-byte mutation fails
    - v2 single member of multi-file matches without neighbor files
    - v1 single member of multi-file:
-     - interior pieces match
-     - boundary pieces reported unverified/partial
-     - full neighbor set allows exact verification
+     - all interior pieces match while first/last boundary piece is unverifiable
+       → accepted as `assumed_v1`
+     - full neighbor set allows exact `exact_v1` verification
+     - zero verifiable interior pieces is not accepted
 4. Policy:
-   - multiple matches choose expected preference
-   - deterministic tie breaker
-   - partial-v1 status stored as configured
+   - same file matching several torrents stores all matches
+   - no match is dropped because another exact/assumed match exists
+   - deterministic ordering in stored/logged results
+   - `assumed_v1` matches are stored with full torrent blob
+   - re-matching replaces stale matches atomically
 
 ### Database/migration tests
 
-- New DB has `local_files` torrent columns.
-- Existing DB migration adds columns.
-- `setLocalFileTorrentMatch` stores full raw `.torrent` blob and all metadata.
-- Clearing/overwriting match works.
+- New DB creates `local_file_torrents` and its index.
+- Existing DB migration creates the table/index safely.
+- Multiple matches stored for one `local_files` row.
+- Each row stores full raw `.torrent` blob and all metadata.
+- `replaceLocalFileTorrentMatches` replaces old matches atomically.
+- Clearing matches removes child rows without affecting the `local_files` row.
 
 ### Integration tests
 
 - Hash a real/temp file with a matching `.torrent` in same dir/parent/config
   directory.
-- Verify `local_files` row receives full `.torrent` bytes after hashing.
+- Verify `local_files` row receives all matching full `.torrent` blobs after
+  hashing, including multiple matching torrents.
+- Verify an `assumed_v1` multi-file match is stored and reported as accepted.
 - Verify `hashingFinished` behavior with asynchronous matching.
 - Verify invalid/missing torrent leaves local file row unmatched without error.
 
@@ -404,8 +452,9 @@ These test the exact v2 per-file root and hybrid v1+BEP47 alignment cases.
 ## Implementation Phases
 
 1. **Schema and DB API**
-   - Add `local_files` columns/migrations.
-   - Add `TorrentMatchInfo` and `AniDBApi` setter/getter.
+   - Create `local_file_torrents` table and index/migration.
+   - Add `TorrentMatchInfo` and one-to-many `AniDBApi` add/replace/get/clear
+     helpers.
 2. **Torrent parser/verifier**
    - Implement `TorrentMetadata` bencode parser and v1/v2/hybrid verifiers.
    - Add unit tests.
@@ -423,17 +472,18 @@ These test the exact v2 per-file root and hybrid v1+BEP47 alignment cases.
 
 ## Acceptance Criteria
 
-- Hashing a file with a matching `.torrent` eventually populates the corresponding
-  `local_files` row with:
+- Hashing a file with matching `.torrent` files eventually attaches **all**
+  matches to the corresponding `local_files` entry, each with:
   - full raw `.torrent` bytes
   - torrent path
   - v1 and/or v2 infohash
   - member path for multi-file torrents
-  - exact/partial match status
+  - match status (`exact_v1`, `exact_v2`, or `assumed_v1`)
 - A renamed local file still matches by content.
 - A single member of a v2/hybrid multi-file torrent is verified exactly without
   needing the other files.
-- v1-only multi-file matching accurately reports boundary-piece limitations
-  instead of claiming false certainty.
+- A single member of a v1-only multi-file torrent is accepted as `assumed_v1`
+  when all verifiable pieces match and only the first and/or last boundary piece
+  is unverifiable because neighboring files are missing.
 - Matching does not block the UI thread or delay normal ED2K hashing more than
   necessary.
