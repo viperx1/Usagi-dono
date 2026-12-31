@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS `local_file_torrents` (
     `torrent_infohash_v1` TEXT DEFAULT '',
     `torrent_infohash_v2` TEXT DEFAULT '',
     `torrent_member_path` TEXT DEFAULT '',
+    `torrent_member_offset` INTEGER DEFAULT 0,
     `torrent_match_status` INTEGER DEFAULT 0,
     `torrent_blob` BLOB NOT NULL,
     `torrent_matched_at` INTEGER NOT NULL,
@@ -167,6 +168,7 @@ Field meanings:
 | `torrent_infohash_v1` | Lowercase hex SHA-1 infohash, empty if no v1 info |
 | `torrent_infohash_v2` | Lowercase hex SHA-256 infohash, empty if no v2 info |
 | `torrent_member_path` | File path inside a multi-file torrent; empty for single-file torrents |
+| `torrent_member_offset` | Byte offset of this file's start in the torrent's piece-aligned/v1 stream (`0` for single-file) |
 | `torrent_match_status` | `0=unmatched`, `1=exact_v1`, `2=exact_v2`, `3=assumed_v1` |
 | `torrent_blob` | Full raw bytes of the matched `.torrent` file |
 | `torrent_matched_at` | Unix timestamp of latest successful mapping |
@@ -197,6 +199,7 @@ struct TorrentMatchInfo {
     QString infohashV1;
     QString infohashV2;
     QString memberPath;
+    qint64 memberOffset = 0; // byte offset in torrent/v1 aligned stream; 0 for single-file
     int matchStatus = 0; // 0=unmatched, 1=exact_v1, 2=exact_v2, 3=assumed_v1
     QByteArray torrentBlob;
     qint64 matchedAt = 0;
@@ -295,8 +298,10 @@ accepted and stored; do not stop after the first match.
 1. Search file tree entries with matching length.
 2. Compute the local file's v2 Merkle root.
 3. Compare with the member's `pieces root`.
-4. Verify the corresponding `piece layers` entry.
-5. Result: exact match using the single local file alone, no neighboring files
+4. Compute `torrent_member_offset` from the sum of piece-aligned lengths of
+   preceding files in the torrent's piece address space.
+5. Verify the corresponding `piece layers` entry.
+6. Result: exact match using the single local file alone, no neighboring files
    required. Every matching torrent is accepted and stored.
 
 ### Multi-file v1-only torrent
@@ -470,8 +475,9 @@ Log:
 - Torrent search root/index count.
 - Candidate count for a hashed file.
 - Verification result per candidate at debug level (length, piece/root match).
-- All accepted matches, their status, torrent path, infohash v1/v2, and member
-  path.
+- All accepted matches, their status, torrent path, infohash v1/v2, member
+  path, and member offset.
+- Whether hashing used single-pass interleaving or fallback.
 - Assumed-v1 reason (first/last boundary piece unverifiable due to missing
   neighbor files).
 - Parse/IO errors and skipped malformed torrents.
@@ -500,6 +506,81 @@ Do not log full `.torrent` binary data.
   data.
 
 ## Tests
+
+### Full red test: single file read -> ED2K + torrent + offset
+
+Add this end-to-end test **before** implementing the single-pass hasher so it
+fails first for the missing behavior, then passes when implementation is done.
+
+Proposed target: `tests/test_torrent_hashing_single_pass.cpp`
+(`testSinglePassHashingOutputsEd2kAndTorrentWithOffset`).
+
+#### Fixture
+
+Create a deterministic temp fixture:
+
+- Multi-file hybrid torrent with piece length `262144` (256 KiB).
+- Layout:
+  - `collection/before.bin` — small file before target
+  - `collection/target.bin` — target file, e.g. `700123` bytes (deliberately not
+    a multiple of 100 KiB ED2K chunk, 16 KiB v2 block, or 256 KiB piece);
+    spans multiple v1 pieces, v2 blocks, and ED2K parts
+  - `collection/after.bin` — optional file after target
+- Build exact v1 `files` with BEP47 padding and v2 `file tree` /
+  `piece layers` for the fixture so the torrent is valid hybrid v1+v2.
+- Put `target.bin` only in the local hashing dataset/row (neighbors may exist in
+  fixture data for torrent construction, but the target must be processable by
+  its own content/root).
+
+#### Read instrumentation
+
+Provide a counting `QIODevice`/file source wrapper used by the hash session in
+the test:
+
+- Counts file open operations.
+- Counts total bytes read from `target.bin`.
+- Fails if any additional open/read of `target.bin` occurs during matching.
+
+This ensures a naive implementation that reads the file once for ED2K and again
+for torrent verification cannot pass.
+
+#### Execution
+
+1. Seed the torrent index/resolver with the fixture `.torrent` so a
+   `TorrentHashPlan` is available before hashing starts.
+2. Hash `collection/target.bin` through the normal single-pass hashing path.
+3. Wait for both ED2K result and torrent evaluation/match persistence to finish.
+
+#### Assertions
+
+1. **Single read only**
+   - `target.bin` open count == `1`.
+   - bytes read from `target.bin` == target file size.
+   - no matcher/fallback second read occurred.
+2. **ED2K output**
+   - returned/stored ED2K hash equals independently computed expected ED2K hash
+     for the fixture bytes.
+3. **Torrent + offset output**
+   - exactly one match is returned/stored for the target (or all matches if
+     fixture includes duplicates).
+   - matched `torrent_path` equals fixture `.torrent` path.
+   - `torrent_blob` equals the exact raw fixture `.torrent` bytes.
+   - `torrent_member_path` equals `collection/target.bin`.
+   - `torrent_member_offset` equals the computed byte offset of `target.bin` in
+     the hybrid/v1 aligned stream (including padding before target).
+   - v1 and v2 infohashes equal expected fixture values.
+   - match status is `exact_v2` for the hybrid fixture (or expected status per
+     policy).
+4. **Boundary correctness**
+   - interleaved piece/Merkle results match the standalone offline verifier for
+     the same fixture; the unaligned 100 KiB ED2K read boundaries did not corrupt
+     torrent hashes.
+
+#### Initial red expectation
+
+Before implementation, the test must run and fail on the missing torrent match /
+`torrent_member_offset` output (and must not be weakened to ignore read count).
+After implementation it must pass with the single-open/single-pass assertions.
 
 ### Unit tests
 
@@ -539,7 +620,7 @@ Do not log full `.torrent` binary data.
 - New DB creates `local_file_torrents` and its index.
 - Existing DB migration creates the table/index safely.
 - Multiple matches stored for one `local_files` row.
-- Each row stores full raw `.torrent` blob and all metadata.
+- Each row stores full raw `.torrent` blob, member offset, and all metadata.
 - `replaceLocalFileTorrentMatches` replaces old matches atomically.
 - Clearing matches removes child rows without affecting the `local_files` row.
 
@@ -550,11 +631,15 @@ Do not log full `.torrent` binary data.
 - Verify `local_files` row receives all matching full `.torrent` blobs after
   hashing, including multiple matching torrents.
 - Verify an `assumed_v1` multi-file match is stored and reported as accepted.
+- Run the full red test described above before implementing the single-pass
+  hasher; verify it fails for missing torrent/offset output without relaxing its
+  single-read assertion.
 - Verify single-pass interleaving:
   - hashing a file with known torrent candidates reads the file once
   - interleaved v1/v2/hybrid hash results match the standalone verifier exactly
   - 100 KiB ED2K chunks crossing 16 KiB block and piece boundaries produce
     correct hashes
+  - output includes expected ED2K hash, full `.torrent` bytes, and member offset
   - multiple candidate torrents with different piece lengths are computed from
     the same read pass
 - Verify fallback path is used only when no torrent plan was available.
@@ -572,6 +657,11 @@ These test the exact v2 per-file root and hybrid v1+BEP47 alignment cases.
 
 ## Implementation Phases
 
+0. **Red test first**
+   - Add `testSinglePassHashingOutputsEd2kAndTorrentWithOffset` with the
+     counting file-source wrapper and fixture as specified above.
+   - Confirm it fails red before implementation, without weakening its
+     single-read/offset assertions.
 1. **Schema and DB API**
    - Create `local_file_torrents` table and index/migration.
    - Add `TorrentMatchInfo` and one-to-many `AniDBApi` add/replace/get/clear
@@ -606,6 +696,7 @@ These test the exact v2 per-file root and hybrid v1+BEP47 alignment cases.
   - torrent path
   - v1 and/or v2 infohash
   - member path for multi-file torrents
+  - member byte offset in the torrent/v1 aligned stream
   - match status (`exact_v1`, `exact_v2`, or `assumed_v1`)
 - A renamed local file still matches by content.
 - A single member of a v2/hybrid multi-file torrent is verified exactly without
