@@ -1193,6 +1193,8 @@ Window::Window()
 	connect(adbapi, SIGNAL(notifyExportNoSuchTemplate(QString)), this, SLOT(getNotifyExportNoSuchTemplate(QString)));
 	connect(adbapi, SIGNAL(notifyEpisodeUpdated(int,int)), this, SLOT(getNotifyEpisodeUpdated(int,int)));
 	connect(adbapi, SIGNAL(notifyAnimeUpdated(int)), this, SLOT(getNotifyAnimeUpdated(int)));
+	connect(adbapi, &myAniDBApi::notifyAnimeRequestFailed,
+	        cardManager, &MyListCardManager::onAnimeRequestFailed);
     connect(loginbutton, SIGNAL(clicked()), this, SLOT(ButtonLoginClick()));
     
     // Initialize playback manager

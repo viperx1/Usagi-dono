@@ -2870,6 +2870,7 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
                                 "WHERE a.aid IN (%2)")
                                 .arg(kPreferredAnimeTitleSql, aidsList);
     
+    QSet<int> aidsWithTerminalMetadataError;
     QSqlQuery q(db);
     if (q.exec(animeQuery)) {
         while (q.next()) {
@@ -2894,6 +2895,9 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
             data.setRelations(q.value(16).toString(), q.value(17).toString());
             data.metadataError = q.value(18).toInt();
             data.hasData = true;
+            if (data.metadataError == 330) {
+                aidsWithTerminalMetadataError.insert(aid);
+            }
         }
     }
     qint64 step1Elapsed = timer.elapsed() - step1Start;
@@ -3109,6 +3113,12 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
     // (See: onMylistLoadingFinished, loadMylistAsCards, applyMylistFilters in window.cpp)
     // This ensures chains are built from the complete dataset, not incrementally during loading
     
+    // Apply persisted terminal 330 results: keep an error-marked entry when
+    // files still reference it, otherwise delete the empty entry on load.
+    for (int aid : std::as_const(aidsWithTerminalMetadataError)) {
+        handleNoSuchAnime(aid);
+    }
+
     // SPECIAL CASE: Handle FINAL PRELOAD scenario to prevent deadlock
     // When chains are already built (m_chainsBuilt=true) but data not ready (m_dataReady=false),
     // it means we're in FINAL PRELOAD loading missing anime after chains were already built.
