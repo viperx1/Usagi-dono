@@ -133,7 +133,8 @@ void TestMissingAnimeDataRequest::createTestDatabase()
            "hidden INTEGER DEFAULT 0, "
            "is_18_restricted INTEGER DEFAULT 0, "
            "relaidlist TEXT, "
-           "relaidtype TEXT)");
+           "relaidtype TEXT, "
+           "metadata_error INTEGER DEFAULT 0)");
 
     q.exec("CREATE TABLE episode ("
            "eid INTEGER PRIMARY KEY, "

@@ -87,6 +87,9 @@ public slots:
     void setRating(const QString& rating);
     void setNeedsFetch(bool needsFetch);
     bool needsFetch() const { return m_needsFetch; }
+    void setMetadataError(const QString& error);
+    void clearMetadataError();
+    QString metadataError() const { return m_metadataError; }
     void setTags(const QList<AnimeCard::TagInfo>& tags);
     void addEpisode(const AnimeCard::EpisodeInfo& episode);
     void clearEpisodes();
@@ -143,6 +146,7 @@ private:
     qint64 m_lastPlayed;  // Most recent last_played timestamp from episodes
     bool m_isHidden;  // Hidden state of card
     bool m_needsFetch;  // Whether card needs data fetching
+    QString m_metadataError;  // Terminal metadata error text, empty if none
     bool m_is18Restricted;  // Whether anime is 18+ restricted
     int m_prequelAid;  // Prequel anime ID (for arrow connection), 0 if none
     int m_sequelAid;  // Sequel anime ID (for arrow connection), 0 if none
@@ -158,6 +162,7 @@ private:
     QLabel *m_ratingLabel;
     QLabel *m_tagsLabel;
     QLabel *m_statsLabel;
+    QLabel *m_metadataErrorLabel;  // Visible terminal metadata error message
     QLabel *m_warningLabel;  // Warning indicator for missing metadata
     QLabel *m_nextEpisodeLabel;  // Shows which episode will play next
     QPushButton *m_playButton;  // Play button for the anime

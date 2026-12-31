@@ -124,6 +124,8 @@ AniDBApi::AniDBApi(QString client_, int clientver_)
 		// Add cache tracking columns for anime data requests
 		query.exec("ALTER TABLE `anime` ADD COLUMN `last_mask` TEXT");
 		query.exec("ALTER TABLE `anime` ADD COLUMN `last_checked` INTEGER");
+		// Terminal metadata error code (e.g. 330 NO SUCH ANIME); cleared on successful ANIME reply
+		query.exec("ALTER TABLE `anime` ADD COLUMN `metadata_error` INTEGER DEFAULT 0");
 		// Add hidden column for card visibility (for existing databases)
 		query.exec("ALTER TABLE `anime` ADD COLUMN `hidden` INTEGER DEFAULT 0");
 		// Create local_files table for directory watcher feature
@@ -587,6 +589,20 @@ void AniDBApi::handleAnimePacketReply(const QString& tag, const QString& replyId
 	failQuery.addBindValue(replyId);
 	failQuery.addBindValue(tag);
 	failQuery.exec();
+
+	if (replyId == "330") {
+		// Persist terminal metadata result so automatic requests do not repeat
+		// on every load/restart. The card manager decides whether to keep the
+		// anime entry (files exist) or delete it (no files).
+		QSqlQuery errorQuery(db);
+		errorQuery.prepare("INSERT INTO `anime` (`aid`, `metadata_error`) VALUES (?, 330) "
+		                   "ON CONFLICT(`aid`) DO UPDATE SET `metadata_error` = 330");
+		errorQuery.addBindValue(aid);
+		if (!errorQuery.exec()) {
+			Logger::log(QString("[AniDB API] Failed to store terminal 330 metadata error for AID %1: %2")
+				.arg(aid).arg(errorQuery.lastError().text()), __FILE__, __LINE__);
+		}
+	}
 	
 	{
 		QMutexLocker locker(&s_animeRequestMutex);
@@ -1222,6 +1238,12 @@ QString AniDBApi::ParseMessage(QString Message, QString ReplyTo, QString ReplyTo
 				}
 				animeInfo.setAnimeId(aid.toInt());  // Ensure aid is set
 				storeAnimeData(animeInfo);
+				{
+					QSqlQuery clearErrorQuery(db);
+					clearErrorQuery.prepare("UPDATE `anime` SET `metadata_error` = 0 WHERE `aid` = ?");
+					clearErrorQuery.addBindValue(aid.toInt());
+					clearErrorQuery.exec();
+				}
 				Logger::log("[AniDB Response] 230 ANIME metadata saved to database - AID: " + aid + " Type: " + animeInfo.type(), __FILE__, __LINE__);
 				// Emit signal to notify UI that anime data was updated
 				Logger::log(QString("[AniDB Response] 230 ANIME emitting notifyAnimeUpdated for AID %1 (tag=%2)")
@@ -2581,7 +2603,8 @@ QString AniDBApi::Anime(int aid, bool force)
 					   "review_count, award_list, is_18_restricted, ann_id, allcinema_id, animenfo_id, "
 					   "tag_name_list, tag_id_list, tag_weight_list, date_record_updated, character_id_list, "
 					   "episodes, highest_episode, special_ep_count, specials_count, credits_count, "
-					   "other_count, trailer_count, parody_count, dateflags, last_mask, last_checked "
+					   "other_count, trailer_count, parody_count, dateflags, last_mask, last_checked, "
+					   "metadata_error "
 					   "FROM `anime` WHERE aid = ?");
 	checkQuery.addBindValue(aid);
 	
@@ -2615,6 +2638,15 @@ QString AniDBApi::Anime(int aid, bool force)
 	{
 		// Anime exists - check which fields are populated and reduce mask
 		Logger::log(QString("[AniDB Mask] Anime exists in database (AID=%1) - checking fields for mask reduction").arg(aid), __FILE__, __LINE__);
+
+		// 330 NO SUCH ANIME is a terminal result for automatic requests. Only an
+		// explicit manual fetch (force=true) may retry it.
+		const int terminalMetadataError = checkQuery.value(36).toInt();
+		if (!force && terminalMetadataError == 330) {
+			Logger::log(QString("[AniDB Mask] Skipping automatic ANIME request for AID %1: terminal metadata error %2")
+				.arg(aid).arg(terminalMetadataError), __FILE__, __LINE__);
+			return GetTag("");
+		}
 		
 		// Track which fields are missing for debug output
 		QStringList missingFields;

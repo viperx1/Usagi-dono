@@ -115,6 +115,12 @@ void AnimeCard::setupUI()
     m_statsLabel = new QLabel("Episodes: 0/0 | Viewed: 0/0", this);
     m_statsLabel->setStyleSheet("font-size: 9pt; color: #333;");
     m_infoLayout->addWidget(m_statsLabel);
+
+    m_metadataErrorLabel = new QLabel(this);
+    m_metadataErrorLabel->setWordWrap(true);
+    m_metadataErrorLabel->setStyleSheet("font-size: 8pt; color: #C62828; font-weight: bold;");
+    m_metadataErrorLabel->hide();
+    m_infoLayout->addWidget(m_metadataErrorLabel);
     
     // Next episode indicator
     m_nextEpisodeLabel = new QLabel("Next: N/A", this);
@@ -650,8 +656,40 @@ void AnimeCard::setNeedsFetch(bool needsFetch)
 {
     m_needsFetch = needsFetch;
     if (needsFetch) {
+        m_warningLabel->setToolTip("Missing metadata - Right-click to fetch data");
+        m_warningLabel->show();
+    } else if (!m_metadataError.isEmpty()) {
+        m_warningLabel->setToolTip(m_metadataError);
         m_warningLabel->show();
     } else {
+        m_warningLabel->hide();
+    }
+}
+
+void AnimeCard::setMetadataError(const QString& error)
+{
+    m_metadataError = error.trimmed();
+    if (m_metadataError.isEmpty()) {
+        clearMetadataError();
+        return;
+    }
+
+    m_metadataErrorLabel->setText(m_metadataError);
+    m_metadataErrorLabel->show();
+    m_needsFetch = false;
+    m_warningLabel->setStyleSheet("font-size: 20pt; color: #D32F2F; background-color: transparent;");
+    m_warningLabel->setToolTip(m_metadataError);
+    m_warningLabel->show();
+}
+
+void AnimeCard::clearMetadataError()
+{
+    m_metadataError.clear();
+    m_metadataErrorLabel->clear();
+    m_metadataErrorLabel->hide();
+    m_warningLabel->setStyleSheet("font-size: 20pt; color: #FFD700; background-color: transparent;");
+    m_warningLabel->setToolTip("Missing metadata - Right-click to fetch data");
+    if (!m_needsFetch) {
         m_warningLabel->hide();
     }
 }

@@ -185,6 +185,9 @@ signals:
 
     // Emitted when relation metadata changes update the displayed chains/arrows
     void seriesChainConnectionsChanged();
+
+    // Emitted after a terminal 330 NO SUCH ANIME entry with no files is deleted
+    void animeEntryRemoved(int aid);
     
     // Emitted when a file should be marked watched on AniDB API
     void fileNeedsApiUpdate(int lid, int size, QString ed2khash, int viewed);
@@ -267,7 +270,7 @@ private:
     class CardCreationData {
     public:
         CardCreationData() 
-            : posterLoaded(false), isHidden(false), is18Restricted(false), eptotal(0), lastPlayed(0), recentEpisodeAirDate(0), hasData(false) {}
+            : posterLoaded(false), isHidden(false), is18Restricted(false), eptotal(0), lastPlayed(0), recentEpisodeAirDate(0), metadataError(0), hasData(false) {}
         
         // Anime basic info - public members for direct access (struct-like interface)
         QString nameRomaji;
@@ -289,6 +292,7 @@ private:
         int eptotal;
         qint64 lastPlayed;
         qint64 recentEpisodeAirDate;
+        int metadataError;  // Terminal AniDB metadata error code (e.g. 330), 0 if none
         
         // Statistics
         AnimeStats stats;
@@ -395,6 +399,13 @@ private:
     
     // Request missing anime metadata
     void requestAnimeMetadata(int aid, const QString& reason = QString(), bool force = false);
+
+    // Handle terminal 330 NO SUCH ANIME: keep metadata error if files exist,
+    // otherwise delete the anime entry and remove its cards.
+    void handleNoSuchAnime(int aid);
+    bool animeHasAssociatedFiles(int aid) const;
+    void removeAnimeEntry(int aid);
+    static QString metadataErrorMessage(int replyId);
     
     // Download poster for anime
     void downloadPoster(int aid, const QString &picname);

@@ -147,7 +147,8 @@ void TestChainFilteringStandalone::createTestDatabase()
         "hidden INTEGER DEFAULT 0, "
         "is_18_restricted INTEGER DEFAULT 0, "
         "relaidlist TEXT, "
-        "relaidtype TEXT"
+        "relaidtype TEXT, "
+        "metadata_error INTEGER DEFAULT 0"
     ")";
     
     if (!query.exec(createAnime)) {

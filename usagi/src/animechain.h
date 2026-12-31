@@ -75,6 +75,15 @@ public:
     
     // Check if chain contains a specific anime ID
     bool contains(int aid) const { return m_animeIds.contains(aid); }
+
+    // Remove an anime from this chain (used when its terminal AniDB entry is deleted)
+    bool removeAnime(int aid) {
+        if (!m_animeIds.removeOne(aid)) {
+            return false;
+        }
+        m_relations.remove(aid);
+        return true;
+    }
     
     // Get unbound relations for an anime (not already in this chain)
     // Returns (prequel_aid, sequel_aid) where 0 means no relation

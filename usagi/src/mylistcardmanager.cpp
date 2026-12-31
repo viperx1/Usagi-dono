@@ -12,6 +12,8 @@
 #include <QElapsedTimer>
 #include <QDateTime>
 #include <QNetworkRequest>
+#include <QApplication>
+#include <QMenu>
 #include <QHash>
 #include <QSet>
 #include <algorithm>
@@ -1313,6 +1315,10 @@ void MyListCardManager::onAnimeUpdated(int aid)
 
 void MyListCardManager::onAnimeRequestFailed(int aid, int replyId)
 {
+    if (replyId == 330) {
+        handleNoSuchAnime(aid);
+        return;
+    }
     {
         QMutexLocker locker(&m_mutex);
         m_animeMetadataRequested.remove(aid);
@@ -1323,6 +1329,206 @@ void MyListCardManager::onAnimeRequestFailed(int aid, int replyId)
     }
     LOG(QString("[MyListCardManager] onAnimeRequestFailed: aid=%1 reply=%2 - cleared in-flight guard for retry")
         .arg(aid).arg(replyId));
+}
+
+QString MyListCardManager::metadataErrorMessage(int replyId)
+{
+    if (replyId == 330) {
+        return QStringLiteral("AniDB: No such anime (330)");
+    }
+    return QStringLiteral("AniDB metadata error (%1)").arg(replyId);
+}
+
+bool MyListCardManager::animeHasAssociatedFiles(int aid) const
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isOpen()) {
+        return false;
+    }
+
+    QSqlQuery mylistQuery(db);
+    mylistQuery.prepare("SELECT EXISTS(SELECT 1 FROM mylist WHERE aid = ?)");
+    mylistQuery.addBindValue(aid);
+    if (mylistQuery.exec() && mylistQuery.next() && mylistQuery.value(0).toInt() > 0) {
+        return true;
+    }
+
+    QSqlQuery fileQuery(db);
+    fileQuery.prepare("SELECT EXISTS(SELECT 1 FROM file WHERE aid = ?)");
+    fileQuery.addBindValue(aid);
+    if (fileQuery.exec() && fileQuery.next() && fileQuery.value(0).toInt() > 0) {
+        return true;
+    }
+    return false;
+}
+
+void MyListCardManager::handleNoSuchAnime(int aid)
+{
+    {
+        QMutexLocker globalLocker(&s_metadataDispatchMutex);
+        s_metadataDispatchInFlight.remove(aid);
+    }
+
+    const bool hasFiles = animeHasAssociatedFiles(aid);
+    LOG(QString("[MyListCardManager] 330 NO SUCH ANIME for aid=%1 - associated files=%2 -> %3")
+        .arg(aid)
+        .arg(hasFiles ? "yes" : "no")
+        .arg(hasFiles ? "keeping terminal metadata error" : "deleting anime entry"));
+
+    if (!hasFiles) {
+        removeAnimeEntry(aid);
+        return;
+    }
+
+    {
+        QMutexLocker locker(&m_mutex);
+        // Terminal for automatic requests; manual Fetch data (force=true) can retry.
+        m_animeMetadataRequested.insert(aid);
+        m_animeNeedingMetadata.remove(aid);
+        m_animeNeedingPoster.remove(aid);
+        auto cacheIt = m_cardCreationDataCache.find(aid);
+        if (cacheIt != m_cardCreationDataCache.end()) {
+            cacheIt->metadataError = 330;
+            cacheIt->hasData = true;
+        }
+    }
+
+    QSqlDatabase db = QSqlDatabase::database();
+    if (db.isOpen()) {
+        QSqlQuery q(db);
+        q.prepare("INSERT INTO `anime` (`aid`, `metadata_error`) VALUES (?, 330) "
+                  "ON CONFLICT(`aid`) DO UPDATE SET `metadata_error` = 330");
+        q.addBindValue(aid);
+        if (!q.exec()) {
+            LOG(QString("[MyListCardManager] Failed to persist terminal metadata error for aid=%1: %2")
+                .arg(aid).arg(q.lastError().text()));
+        }
+    }
+
+    QList<AnimeCard*> cards;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (AnimeCard *tracked = m_cards.value(aid, nullptr)) {
+            cards.append(tracked);
+        }
+    }
+    cards.append(standaloneCardsFor(aid));
+    for (AnimeCard *card : std::as_const(cards)) {
+        if (!card) {
+            continue;
+        }
+        card->setMetadataError(metadataErrorMessage(330));
+        card->setNeedsFetch(false);
+    }
+    emit cardUpdated(aid);
+}
+
+void MyListCardManager::removeAnimeEntry(int aid)
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    if (db.isOpen()) {
+        db.transaction();
+        QSqlQuery q(db);
+        q.prepare("DELETE FROM `anime` WHERE `aid` = ?");
+        q.addBindValue(aid);
+        q.exec();
+        q.prepare("DELETE FROM `anime_titles` WHERE `aid` = ?");
+        q.addBindValue(aid);
+        q.exec();
+        q.prepare("DELETE FROM `deletion_locks` WHERE `aid` = ?");
+        q.addBindValue(aid);
+        q.exec();
+        db.commit();
+    }
+
+    QList<AnimeCard*> cardsToRetire;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (AnimeCard *tracked = m_cards.take(aid)) {
+            cardsToRetire.append(tracked);
+        }
+        auto standaloneIt = m_standaloneCards.find(aid);
+        if (standaloneIt != m_standaloneCards.end()) {
+            for (const QPointer<AnimeCard> &ptr : standaloneIt.value()) {
+                if (!ptr.isNull()) {
+                    cardsToRetire.append(ptr.data());
+                }
+            }
+            m_standaloneCards.erase(standaloneIt);
+        }
+
+        m_cardCreationDataCache.remove(aid);
+        m_animeNeedingMetadata.remove(aid);
+        m_animeMetadataRequested.remove(aid);
+        m_animeNeedingPoster.remove(aid);
+        m_animePicnames.remove(aid);
+        m_pendingCardUpdates.remove(aid);
+        m_expandedChainAnimeIds.remove(aid);
+
+        auto removeFromChains = [aid](QList<AnimeChain>& chains) {
+            QList<AnimeChain> filtered;
+            filtered.reserve(chains.size());
+            for (AnimeChain &chain : chains) {
+                chain.removeAnime(aid);
+                if (!chain.isEmpty()) {
+                    filtered.append(chain);
+                }
+            }
+            chains = filtered;
+        };
+        removeFromChains(m_chainList);
+        removeFromChains(m_displayedChains);
+
+        m_aidToChainIndex.clear();
+        const QList<AnimeChain>& activeChains =
+            (!m_displayedChains.isEmpty()) ? m_displayedChains : m_chainList;
+        for (int i = 0; i < activeChains.size(); ++i) {
+            for (int chainAid : activeChains.at(i).getAnimeIds()) {
+                m_aidToChainIndex[chainAid] = i;
+            }
+        }
+
+        if (m_chainModeEnabled && !m_displayedChains.isEmpty()) {
+            m_orderedAnimeIds.clear();
+            for (const AnimeChain &chain : std::as_const(m_displayedChains)) {
+                const QList<int> chainAnimeIds = chain.getAnimeIds();
+                for (int chainAid : chainAnimeIds) {
+                    m_orderedAnimeIds.append(chainAid);
+                }
+            }
+        } else {
+            m_orderedAnimeIds.removeAll(aid);
+        }
+
+        if (m_layout) {
+            for (AnimeCard *card : std::as_const(cardsToRetire)) {
+                m_layout->removeWidget(card);
+            }
+        }
+    }
+    {
+        QMutexLocker globalLocker(&s_metadataDispatchMutex);
+        s_metadataDispatchInFlight.remove(aid);
+    }
+
+    for (AnimeCard *card : std::as_const(cardsToRetire)) {
+        if (!card) {
+            continue;
+        }
+        if (QWidget *popup = QApplication::activePopupWidget()) {
+            if (popup == card || popup->parentWidget() == card) {
+                popup->close();
+            }
+        }
+        card->hide();
+        card->deleteLater();
+    }
+
+    emit animeEntryRemoved(aid);
+    emit seriesChainConnectionsChanged();
+
+    LOG(QString("[MyListCardManager] Deleted full anime entry for aid=%1 after 330 NO SUCH ANIME (no files)")
+        .arg(aid));
 }
 
 void MyListCardManager::onFetchDataRequested(int aid)
@@ -1759,8 +1965,15 @@ AnimeCard* MyListCardManager::createCard(int aid)
     
     connectCardSignals(card);
     
-    // Show warning indicator if metadata or poster is missing (instead of auto-fetching)
-    if (m_animeNeedingMetadata.contains(aid) || m_animeNeedingPoster.contains(aid)) {
+    // Show warning indicator if metadata or poster is missing (instead of auto-fetching).
+    // A persisted terminal metadata error (e.g. 330 NO SUCH ANIME) takes precedence
+    // and suppresses automatic fetch attempts.
+    if (data.metadataError != 0) {
+        card->setMetadataError(metadataErrorMessage(data.metadataError));
+        QMutexLocker errLocker(&m_mutex);
+        m_animeNeedingMetadata.remove(aid);
+        m_animeNeedingPoster.remove(aid);
+    } else if (m_animeNeedingMetadata.contains(aid) || m_animeNeedingPoster.contains(aid)) {
         card->setNeedsFetch(true);
     }
     
@@ -1826,10 +2039,17 @@ AnimeCard* MyListCardManager::createStandaloneCard(int aid, QWidget *parent)
     bool needsFetch = false;
     {
         QMutexLocker locker(&m_mutex);
-        needsFetch = m_animeNeedingMetadata.contains(aid)
-                  || m_animeNeedingPoster.contains(aid);
+        if (data.metadataError != 0) {
+            m_animeNeedingMetadata.remove(aid);
+            m_animeNeedingPoster.remove(aid);
+        } else {
+            needsFetch = m_animeNeedingMetadata.contains(aid)
+                      || m_animeNeedingPoster.contains(aid);
+        }
     }
-    if (needsFetch) {
+    if (data.metadataError != 0) {
+        card->setMetadataError(metadataErrorMessage(data.metadataError));
+    } else if (needsFetch) {
         card->setNeedsFetch(true);
     }
 
@@ -1921,7 +2141,7 @@ void MyListCardManager::updateCardFromDatabase(int aid)
                       "%1 AS anime_title, "
                       "a.eps, a.typename, a.startdate, a.enddate, a.picname, a.poster_image, a.category, "
                       "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, "
-                      "a.relaidlist, a.relaidtype "
+                      "a.relaidlist, a.relaidtype, a.metadata_error "
                       "FROM anime a "
                       "WHERE a.aid = ?").arg(kPreferredAnimeTitleSql));
     q.addBindValue(aid);
@@ -1948,6 +2168,7 @@ void MyListCardManager::updateCardFromDatabase(int aid)
     QString tagWeightList = q.value(13).toString();
     QString relAidList = q.value(14).toString();
     QString relTypeList = q.value(15).toString();
+    const int metadataError = q.value(16).toInt();
 
     // Update anime name using helper
     QString animeName = determineAnimeName(animeNameRomaji, animeNameEnglish, animeTitle, aid);
@@ -1993,6 +2214,7 @@ void MyListCardManager::updateCardFromDatabase(int aid)
         it->episodes = episodes;
         it->posterData = posterData;
         it->posterLoaded = true;
+        it->metadataError = metadataError;
         it->hasData = true;
         it->setRelations(relAidList, relTypeList);
 
@@ -2064,6 +2286,11 @@ void MyListCardManager::updateCardFromDatabase(int aid)
         loadEpisodesForCardFromCache(card, aid, episodes);
         card->setStatistics(stats.normalEpisodes(), totalNormalEpisodes,
                            stats.normalViewed(), stats.otherEpisodes(), stats.otherViewed());
+        if (metadataError != 0) {
+            card->setMetadataError(metadataErrorMessage(metadataError));
+        } else {
+            card->clearMetadataError();
+        }
     }
 
     emit cardUpdated(aid);
@@ -2438,6 +2665,13 @@ void MyListCardManager::requestAnimeMetadata(int aid, const QString& reason, boo
             .arg(aid)
             .arg(m_animeMetadataRequested.contains(aid) ? "true" : "false")
             .arg(m_animeMetadataRequested.size()));
+        const auto terminalIt = m_cardCreationDataCache.constFind(aid);
+        if (!force && terminalIt != m_cardCreationDataCache.constEnd() && terminalIt->metadataError != 0) {
+            LOG(QString("[MyListCardManager] requestAnimeMetadata[%1] terminal metadata error %2 for anime %3 - skipping automatic request")
+                .arg(requestSeq).arg(terminalIt->metadataError).arg(aid));
+            m_animeMetadataRequested.insert(aid);
+            return;
+        }
         if (m_animeMetadataRequested.contains(aid) && !force) {
             if (reason.isEmpty()) {
                 LOG(QString("[MyListCardManager] requestAnimeMetadata[%1] local dedupe hit for anime %2 - skipping duplicate request").arg(requestSeq).arg(aid));
@@ -2631,7 +2865,7 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
                                 "%1 AS anime_title, "
                                 "a.typename, a.startdate, a.enddate, a.picname, a.category, "
                                 "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, a.hidden, a.is_18_restricted, "
-                                "a.relaidlist, a.relaidtype "
+                                "a.relaidlist, a.relaidtype, a.metadata_error "
                                 "FROM anime a "
                                 "WHERE a.aid IN (%2)")
                                 .arg(kPreferredAnimeTitleSql, aidsList);
@@ -2658,6 +2892,7 @@ void MyListCardManager::preloadCardCreationData(const QList<int>& aids)
             data.isHidden = q.value(14).toInt() == 1;
             data.is18Restricted = q.value(15).toInt() == 1;
             data.setRelations(q.value(16).toString(), q.value(17).toString());
+            data.metadataError = q.value(18).toInt();
             data.hasData = true;
         }
     }
@@ -2953,7 +3188,7 @@ void MyListCardManager::preloadRelationDataForChainExpansion(const QList<int>& b
                             "%1 AS anime_title, "
                             "a.typename, a.startdate, a.enddate, a.picname, a.category, "
                             "a.rating, a.tag_name_list, a.tag_id_list, a.tag_weight_list, a.hidden, a.is_18_restricted, "
-                            "a.relaidlist, a.relaidtype "
+                            "a.relaidlist, a.relaidtype, a.metadata_error "
                             "FROM anime a "
                             "WHERE a.aid IN (%2)")
                             .arg(kPreferredAnimeTitleSql, aidsList);
@@ -2982,6 +3217,7 @@ void MyListCardManager::preloadRelationDataForChainExpansion(const QList<int>& b
             data.isHidden = q.value(14).toInt() == 1;
             data.is18Restricted = q.value(15).toInt() == 1;
             data.setRelations(q.value(16).toString(), q.value(17).toString());
+            data.metadataError = q.value(18).toInt();
             data.hasData = true;
         }
     }

@@ -51,6 +51,8 @@ private slots:
     void testVirtualFlowRefreshVisibleRange();
     void testStandaloneCardTracksHideAndUpdates();
     void testRelationMetadataRefreshUpdatesChainConnections();
+    void testNoSuchAnimeWithFilesShowsTerminalError();
+    void testNoSuchAnimeWithoutFilesDeletesEntry();
     void testCardCaching();
     void testIndividualUpdate();
     void testBatchUpdates();
@@ -159,7 +161,8 @@ void TestMyListCardManager::createTestDatabase()
            "hidden INTEGER DEFAULT 0, "
            "is_18_restricted INTEGER DEFAULT 0, "
            "relaidlist TEXT, "
-           "relaidtype TEXT)");
+           "relaidtype TEXT, "
+           "metadata_error INTEGER DEFAULT 0)");
     
     // Create episode table
     q.exec("CREATE TABLE episode ("
@@ -638,6 +641,96 @@ void TestMyListCardManager::testRelationMetadataRefreshUpdatesChainConnections()
     QCOMPARE(wazaCard->getSequelAid(), 0);
     QCOMPARE(manager->getAnimeIdList(), QList<int>({18424, 19436}));
     QVERIFY(chainSpy.count() >= 2);
+}
+
+void TestMyListCardManager::testNoSuchAnimeWithFilesShowsTerminalError()
+{
+    insertTestAnime(9701, "No Such Anime With File");
+    insertTestEpisode(9701, 9702, "Episode 1", "1");
+    insertTestMylistEntry(9703, 9701, 9702);
+
+    QList<int> aids{9701};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+    manager->setAnimeIdList(aids, true);
+
+    AnimeCard *tracked = manager->createCard(9701);
+    AnimeCard *standalone = manager->createStandaloneCard(9701, container);
+    QVERIFY(tracked != nullptr);
+    QVERIFY(standalone != nullptr);
+
+    manager->onAnimeRequestFailed(9701, 330);
+
+    const QString expectedError = QStringLiteral("AniDB: No such anime (330)");
+    QCOMPARE(tracked->metadataError(), expectedError);
+    QCOMPARE(standalone->metadataError(), expectedError);
+    QVERIFY(!tracked->needsFetch());
+    QVERIFY(!standalone->needsFetch());
+
+    auto hasErrorLabel = [](AnimeCard *card) {
+        const QList<QLabel*> labels = card->findChildren<QLabel*>();
+        for (QLabel *label : labels) {
+            if (label->text() == QStringLiteral("AniDB: No such anime (330)") && !label->isHidden()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QVERIFY(hasErrorLabel(tracked));
+    QVERIFY(hasErrorLabel(standalone));
+
+    QSqlQuery q(db);
+    q.prepare("SELECT metadata_error FROM anime WHERE aid = ?");
+    q.addBindValue(9701);
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toInt(), 330);
+
+    q.prepare("SELECT COUNT(*) FROM anime WHERE aid = ?");
+    q.addBindValue(9701);
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toInt(), 1);
+    q.prepare("SELECT COUNT(*) FROM mylist WHERE aid = ?");
+    q.addBindValue(9701);
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toInt(), 1);
+
+    // A later card created from cache also reflects the terminal error.
+    QPointer<AnimeCard> lazilyCreated = manager->createStandaloneCard(9701, container);
+    QVERIFY(lazilyCreated != nullptr);
+    QCOMPARE(lazilyCreated->metadataError(), expectedError);
+    QVERIFY(!lazilyCreated->needsFetch());
+}
+
+void TestMyListCardManager::testNoSuchAnimeWithoutFilesDeletesEntry()
+{
+    insertTestAnime(9711, "No Such Anime No Files");
+
+    QList<int> aids{9711};
+    manager->preloadCardCreationData(aids);
+    manager->buildChainsFromCache();
+    manager->setAnimeIdList(aids, true);
+    QVERIFY(manager->createCard(9711) != nullptr);
+    QVERIFY(manager->createStandaloneCard(9711, container) != nullptr);
+
+    QSignalSpy removedSpy(manager, &MyListCardManager::animeEntryRemoved);
+    manager->onAnimeRequestFailed(9711, 330);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(removedSpy.count(), 1);
+    QCOMPARE(removedSpy.takeFirst().at(0).toInt(), 9711);
+    QVERIFY(!manager->hasCard(9711));
+    QVERIFY(!manager->hasCachedData(9711));
+    QVERIFY(!manager->getAnimeIdList().contains(9711));
+
+    QSqlQuery q(db);
+    q.prepare("SELECT COUNT(*) FROM anime WHERE aid = ?");
+    q.addBindValue(9711);
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toInt(), 0);
+    q.prepare("SELECT COUNT(*) FROM anime_titles WHERE aid = ?");
+    q.addBindValue(9711);
+    QVERIFY(q.exec() && q.next());
+    QCOMPARE(q.value(0).toInt(), 0);
 }
 
 void TestMyListCardManager::testCardCaching()

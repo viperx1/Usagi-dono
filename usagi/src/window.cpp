@@ -705,6 +705,26 @@ Window::Window()
             mylistVirtualLayout->refreshArrows();
         }
     });
+
+    connect(cardManager, &MyListCardManager::animeEntryRemoved, this, [this](int aid) {
+        mylistAnimeIdSet.remove(aid);
+        allAnimeIdsList.removeAll(aid);
+        if (animeAlternativeTitlesCache.contains(aid)) {
+            animeAlternativeTitlesCache.removeAnime(aid);
+        }
+        for (int i = animeCards.size() - 1; i >= 0; --i) {
+            AnimeCard *card = animeCards.at(i);
+            if (card && card->getAnimeId() == aid) {
+                animeCards.removeAt(i);
+            }
+        }
+        if (mylistVirtualLayout) {
+            const QList<int> orderedAids = cardManager->getAnimeIdList();
+            mylistVirtualLayout->setItemCount(orderedAids.size());
+            mylistVirtualLayout->refresh();
+            mylistVirtualLayout->refreshArrows();
+        }
+    });
     
     // Connect episode data request signal to fetch missing episode data
     connect(cardManager, &MyListCardManager::episodeDataRequested, this, [this](int eid) {
